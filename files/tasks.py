@@ -84,6 +84,9 @@ logger = get_task_logger(__name__)
 STALE_ENCODING_MEDIA_PER_RUN = 10
 # Outlives one media's recovery so a merge cannot start on a group being rebuilt.
 STALE_ENCODING_LOCK_SECONDS = 300
+# A requeued row frees a rate-limit slot while its first message may still be queued, so one
+# run of recover_lost_pending_encodings returns at most this many rows to the drain.
+LOST_PENDING_ENCODINGS_PER_RUN = 10
 
 # How long mp4hls may remux before the worker discards the partial output.
 MP4HLS_SUBPROCESS_TIMEOUT = 600
@@ -288,6 +291,19 @@ def chunkize_media(self, friendly_token, profiles, force=True):
     return True
 
 
+def _claim_encoding(encoding_id, task_id):
+    """Mark the row running for this task, and return False when the row is gone or another task has it.
+
+    A row can have two messages, because recover_lost_pending_encodings cannot tell a lost message
+    from one still waiting in the queue. The first delivery to start takes the pending row; a retry
+    of that task finds its own task_id.
+    """
+    claimable = Q(status="pending")
+    if task_id:
+        claimable |= Q(task_id=task_id)
+    return bool(Encoding.objects.filter(claimable, id=encoding_id).update(status="running", task_dispatched=True))
+
+
 class EncodingTask(Task):
     def on_failure(self, exc, task_id, args, kwargs, einfo):
         # mainly used to run some post failure steps
@@ -377,30 +393,29 @@ def encode_media(
             record_encoding_failure("duplicate chunk encoding")
             return False
         else:
-            try:
-                encoding = Encoding.objects.get(id=encoding_id)
-                encoding.status = "running"
-                Encoding.objects.filter(
-                    media=media,
-                    profile=profile,
-                    chunk=True,
-                    chunk_file_path=chunk_file_path,
-                ).exclude(id=encoding_id).delete()
-            except Encoding.DoesNotExist:
-                logger.info("Chunk encoding %s no longer exists; skipping task", encoding_id)
+            if not _claim_encoding(encoding_id, task_id):
+                logger.info("Chunk encoding %s is gone or another task started it; skipping task", encoding_id)
                 return False
+            encoding = Encoding.objects.get(id=encoding_id)
+            Encoding.objects.filter(
+                media=media,
+                profile=profile,
+                chunk=True,
+                chunk_file_path=chunk_file_path,
+            ).exclude(id=encoding_id).delete()
     else:
         if Encoding.objects.filter(media=media, profile=profile).count() > 1 and force is False:
             Encoding.objects.filter(id=encoding_id).delete()
             record_encoding_failure("duplicate encoding")
             return False
+        elif _claim_encoding(encoding_id, task_id):
+            encoding = Encoding.objects.get(id=encoding_id)
+            Encoding.objects.filter(media=media, profile=profile).exclude(id=encoding_id).delete()
+        elif Encoding.objects.filter(id=encoding_id).exists():
+            logger.info("Encoding %s was started by another task; skipping task", encoding_id)
+            return False
         else:
-            try:
-                encoding = Encoding.objects.get(id=encoding_id)
-                encoding.status = "running"
-                Encoding.objects.filter(media=media, profile=profile).exclude(id=encoding_id).delete()
-            except Encoding.DoesNotExist:
-                encoding = Encoding(media=media, profile=profile, status="running")
+            encoding = Encoding(media=media, profile=profile, status="running")
 
     if task_id:
         encoding.task_id = task_id
@@ -1185,6 +1200,31 @@ def _reencode_dead_profiles(media_id, profile_ids, stale_cutoff):
         for lock_key, lock_token in held_locks:
             if chunk_finalisation_cache.get(lock_key) == lock_token:
                 chunk_finalisation_cache.delete(lock_key)
+
+
+@task(name="recover_lost_pending_encodings", queue="short_tasks")
+def recover_lost_pending_encodings():
+    """Return dispatched encodes that no worker started within PENDING_STATE_STALE to the deferred drain.
+
+    A message lost before a worker reserved it, in a broker purge or restart, leaves its row
+    'pending' with task_dispatched set: the drain skips it and the rate limits count it for good.
+    The row cannot tell a lost message from one still waiting, so this only marks it undispatched
+    and leaves sending, and capacity, to dispatch_deferred_encodings. If the first message was
+    only waiting, _claim_encoding lets whichever message starts first encode the row once.
+    """
+    stale_cutoff = timezone.now() - timedelta(seconds=settings.PENDING_STATE_STALE)
+    lost = Encoding.objects.filter(status="pending", task_dispatched=True, update_date__lt=stale_cutoff)
+    lost_ids = list(lost.order_by("update_date").values_list("id", flat=True)[:LOST_PENDING_ENCODINGS_PER_RUN])
+    requeued = lost.filter(id__in=lost_ids).update(task_dispatched=False)
+    if requeued:
+        logger.warning("Returned %d encodes no worker started to the deferred drain", requeued)
+    return {
+        "outcome": "succeeded",
+        "reason_code": "none",
+        "processed": len(lost_ids),
+        "changed": requeued,
+        "failed": 0,
+    }
 
 
 @task(name="clear_sessions", queue="short_tasks")
@@ -2131,7 +2171,9 @@ def _dispatch_deferred_encodings_inner():
             continue
 
         # Atomically claim the row before dispatching to prevent duplicate dispatch
-        claimed = Encoding.objects.filter(id=encoding.id, task_dispatched=False).update(task_dispatched=True)
+        claimed = Encoding.objects.filter(id=encoding.id, task_dispatched=False).update(
+            task_dispatched=True, update_date=timezone.now()
+        )
         if not claimed:
             continue
 

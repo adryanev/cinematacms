@@ -252,6 +252,7 @@ DOMAIN_OPERATIONS = frozenset(
         "scheduled.apply_visibility_schedules",
         "scheduled.recover_stalled_chunk_groups",
         "scheduled.check_running_states",
+        "scheduled.recover_lost_pending_encodings",
         "other",
     }
 )
@@ -347,6 +348,7 @@ TASK_FAMILY_BY_NAME = {
     "dispatch_deferred_encodings": "encoding",
     "apply_visibility_schedules": "media_lifecycle",
     "recover_stalled_chunk_groups": "encoding",
+    "recover_lost_pending_encodings": "encoding",
     "deliver_email": "email_delivery",
     "recover_stale_email_deliveries": "email_delivery",
     "cleanup_email_delivery_receipts": "email_delivery",

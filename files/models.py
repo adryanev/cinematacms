@@ -1362,7 +1362,7 @@ class Media(models.Model):
         claimed = Encoding.objects.filter(
             id=encoding.id,
             task_dispatched=False,
-        ).update(task_dispatched=True)
+        ).update(task_dispatched=True, update_date=timezone.now())
         if not claimed:
             # Already claimed by another concurrent dispatch
             return False

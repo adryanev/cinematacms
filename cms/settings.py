@@ -406,6 +406,11 @@ CELERY_BEAT_SCHEDULE = {
         "task": "check_running_states",
         "schedule": crontab(minute="*/10"),
     },
+    # Return dispatched encodes whose message was lost from the broker to the deferred drain
+    "recover_lost_pending_encodings": {
+        "task": "recover_lost_pending_encodings",
+        "schedule": crontab(minute="*/10"),
+    },
     # clear expired sessions, every sunday 1.01am. By default Django has 2week expire date
     "clear_sessions": {
         "task": "clear_sessions",
@@ -557,6 +562,10 @@ MEDIA_ACTION_IP_HMAC_KEY = os.getenv("MEDIA_ACTION_IP_HMAC_KEY", "")
 # considered as stale...unfortunately v9 seems to not include time
 # some times so raising this high
 RUNNING_STATE_STALE = 60 * 60 * 2
+# how many seconds a dispatched encode may wait for a worker before its message is
+# presumed lost and the row goes back to the deferred drain. No value bounds the
+# real queue wait, so encode_media runs a row once whichever message starts first.
+PENDING_STATE_STALE = 60 * 60 * 2
 
 # how many times an item need be reported
 # to get to private state automatically
