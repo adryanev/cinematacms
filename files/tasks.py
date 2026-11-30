@@ -292,7 +292,7 @@ def chunkize_media(self, friendly_token, profiles, force=True):
 
 
 def _claim_encoding(encoding_id, task_id):
-    """Mark the row running for this task, and return False when the row is gone or another task has it.
+    """Mark the row running for this task and return it, or None when the row is gone or another task has it.
 
     A row can have two messages, because recover_lost_pending_encodings cannot tell a lost message
     from one still waiting in the queue. The first delivery to start takes the pending row; a retry
@@ -301,7 +301,12 @@ def _claim_encoding(encoding_id, task_id):
     claimable = Q(status="pending")
     if task_id:
         claimable |= Q(task_id=task_id)
-    return bool(Encoding.objects.filter(claimable, id=encoding_id).update(status="running", task_dispatched=True))
+    if not Encoding.objects.filter(claimable, id=encoding_id).update(status="running", task_dispatched=True):
+        return None
+    try:
+        return Encoding.objects.get(id=encoding_id)
+    except Encoding.DoesNotExist:
+        return None
 
 
 class EncodingTask(Task):
@@ -393,10 +398,10 @@ def encode_media(
             record_encoding_failure("duplicate chunk encoding")
             return False
         else:
-            if not _claim_encoding(encoding_id, task_id):
+            encoding = _claim_encoding(encoding_id, task_id)
+            if encoding is None:
                 logger.info("Chunk encoding %s is gone or another task started it; skipping task", encoding_id)
                 return False
-            encoding = Encoding.objects.get(id=encoding_id)
             Encoding.objects.filter(
                 media=media,
                 profile=profile,
@@ -408,8 +413,8 @@ def encode_media(
             Encoding.objects.filter(id=encoding_id).delete()
             record_encoding_failure("duplicate encoding")
             return False
-        elif _claim_encoding(encoding_id, task_id):
-            encoding = Encoding.objects.get(id=encoding_id)
+        encoding = _claim_encoding(encoding_id, task_id)
+        if encoding is not None:
             Encoding.objects.filter(media=media, profile=profile).exclude(id=encoding_id).delete()
         elif Encoding.objects.filter(id=encoding_id).exists():
             logger.info("Encoding %s was started by another task; skipping task", encoding_id)
@@ -1206,11 +1211,10 @@ def _reencode_dead_profiles(media_id, profile_ids, stale_cutoff):
 def recover_lost_pending_encodings():
     """Return dispatched encodes that no worker started within PENDING_STATE_STALE to the deferred drain.
 
-    A message lost before a worker reserved it, in a broker purge or restart, leaves its row
-    'pending' with task_dispatched set: the drain skips it and the rate limits count it for good.
-    The row cannot tell a lost message from one still waiting, so this only marks it undispatched
-    and leaves sending, and capacity, to dispatch_deferred_encodings. If the first message was
-    only waiting, _claim_encoding lets whichever message starts first encode the row once.
+    A broker purge or restart can drop a message before a worker reserves it. Its row stays
+    'pending' and dispatched, which the drain skips and the rate limits count for good. A lost
+    message looks the same as one still queued, so the row is only marked undispatched, and
+    dispatch_deferred_encodings sends it again under the rate limits.
     """
     stale_cutoff = timezone.now() - timedelta(seconds=settings.PENDING_STATE_STALE)
     lost = Encoding.objects.filter(status="pending", task_dispatched=True, update_date__lt=stale_cutoff)
