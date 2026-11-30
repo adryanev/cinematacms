@@ -3,7 +3,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from django.conf import settings
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from files import tasks
@@ -129,54 +129,129 @@ class RecoverLostPendingEncodingsTests(EncodingRowsMixin, TestCase):
 
 
 @patch("files.tasks.produce_ffmpeg_commands", return_value=[])
-class DuplicateEncodeDeliveryTests(EncodingRowsMixin, TestCase):
-    """A requeued row can have two messages; only the first delivery to start encodes it."""
+class EncodeDeliveryTests(EncodingRowsMixin, TestCase):
+    """Only the message of a row's latest dispatch, or a retry of it, encodes the row."""
 
-    def _deliver(self, encoding, task_id):
+    def setUp(self):
+        super().setUp()
+        queue_patch = patch.object(tasks.encode_media, "apply_async")
+        self.encode_queue = queue_patch.start()
+        self.addCleanup(queue_patch.stop)
+
+    def _deliver(self, encoding_id, task_id):
         return tasks.encode_media.apply(
-            args=[self.media.friendly_token, self.profile.id, encoding.id, "url"], task_id=task_id
+            args=[self.media.friendly_token, self.profile.id, encoding_id, "url"], task_id=task_id
         ).result
 
-    def test_the_first_delivery_to_start_encodes_the_row(self, _commands):
-        encoding = self._encoding(LOST)
+    def _dispatch_from_the_drain(self):
+        tasks.dispatch_deferred_encodings()
+        return self.encode_queue.call_args.kwargs.get("task_id")
 
-        self._deliver(encoding, task_id="original")
+    def _lose_and_recover(self, encoding):
+        Encoding.objects.filter(pk=encoding.pk).update(update_date=timezone.now() - LOST)
+        tasks.recover_lost_pending_encodings()
+
+    def test_a_recovered_encode_is_encoded_by_its_resent_message_only(self, commands):
+        encoding = self._encoding(task_dispatched=False)
+        original_task_id = self._dispatch_from_the_drain()
+        self._lose_and_recover(encoding)
+        resent_task_id = self._dispatch_from_the_drain()
+
+        self._deliver(encoding.id, original_task_id)
+        commands.assert_not_called()
+        self._deliver(encoding.id, resent_task_id)
+
+        commands.assert_called_once()
+        encoding.refresh_from_db()
+        self.assertEqual((encoding.status, encoding.task_id), ("fail", resent_task_id))
+
+    @override_settings(MAX_USER_CONCURRENT_ENCODES=1)
+    def test_the_original_message_of_a_recovered_encode_does_not_run_over_the_users_cap(self, commands):
+        recovered = self._encoding(task_dispatched=False)
+        original_task_id = self._dispatch_from_the_drain()
+        self._lose_and_recover(recovered)
+        other_profile = EncodeProfile.objects.create(name="h264-480", extension="mp4", codec="h264", resolution=480)
+        slot_taker = Encoding.objects.create(media=self.media, profile=other_profile, task_dispatched=False)
+        self.assertTrue(self.media._dispatch_encoding(slot_taker, other_profile, force=True))
+
+        self._deliver(recovered.id, original_task_id)
+
+        commands.assert_not_called()
+        recovered.refresh_from_db()
+        self.assertEqual((recovered.status, recovered.task_dispatched), ("pending", False))
+
+    def test_a_message_dispatched_before_task_ids_were_recorded_encodes_its_row(self, commands):
+        encoding = self._encoding()
+
+        self._deliver(encoding.id, "original")
 
         encoding.refresh_from_db()
         self.assertEqual((encoding.status, encoding.task_id), ("fail", "original"))
 
-    def test_a_later_delivery_of_a_started_row_does_nothing(self, _commands):
+    def test_a_message_dispatched_before_task_ids_were_recorded_does_not_start_a_recovered_row(self, commands):
+        encoding = self._encoding(LOST)
+        tasks.recover_lost_pending_encodings()
+
+        self._deliver(encoding.id, "original")
+
+        commands.assert_not_called()
+        encoding.refresh_from_db()
+        self.assertEqual((encoding.status, encoding.task_dispatched), ("pending", False))
+
+    def test_a_message_for_a_retired_encode_creates_nothing(self, commands):
+        retired = self._encoding(task_id="original")
+        retired_id = retired.id
+        with patch("files.models._schedule_storage_usage_refresh_for_media"):
+            retired.delete()
+        replacement = self._encoding(task_id="replacement")
+
+        self.assertFalse(self._deliver(retired_id, "original"))
+
+        commands.assert_not_called()
+        self.assertEqual(list(Encoding.objects.values_list("id", "status")), [(replacement.id, "pending")])
+
+    def test_a_started_encode_is_not_taken_for_a_dead_worker_before_its_first_save(self, commands):
+        queued_past_the_running_stale_limit = timedelta(seconds=settings.RUNNING_STATE_STALE + 60)
+        encoding = self._encoding(queued_past_the_running_stale_limit, task_id="original")
+        running_check = {}
+        save = Encoding.save
+
+        def run_the_dead_worker_check_before_the_first_save(instance, *args, **kwargs):
+            if "result" not in running_check:
+                running_check["result"] = None
+                running_check["result"] = tasks.check_running_states()
+            return save(instance, *args, **kwargs)
+
+        with patch.object(Encoding, "save", run_the_dead_worker_check_before_the_first_save):
+            self._deliver(encoding.id, "original")
+
+        self.assertEqual(running_check["result"]["changed"], 0)
+        commands.assert_called_once()
+
+    def test_a_later_delivery_of_a_started_row_does_nothing(self, commands):
         encoding = self._encoding(status="running", task_id="original")
 
-        result = self._deliver(encoding, task_id="requeued")
+        result = self._deliver(encoding.id, "requeued")
 
         self.assertFalse(result)
         encoding.refresh_from_db()
         self.assertEqual((encoding.status, encoding.task_id), ("running", "original"))
-        _commands.assert_not_called()
+        commands.assert_not_called()
 
-    def test_a_later_delivery_of_a_finished_row_does_nothing(self, _commands):
-        encoding = self._encoding(status="success", task_id="original")
+    def test_a_redelivery_of_a_finished_row_does_nothing(self, commands):
+        for task_id in ("original", "requeued"):
+            with self.subTest(task_id=task_id):
+                commands.reset_mock()
+                encoding = self._encoding(status="success", task_id="original")
 
-        self._deliver(encoding, task_id="requeued")
+                self._deliver(encoding.id, task_id)
 
-        self.assertEqual(Encoding.objects.get(pk=encoding.pk).status, "success")
-        _commands.assert_not_called()
+                self.assertEqual(Encoding.objects.get(pk=encoding.pk).status, "success")
+                commands.assert_not_called()
 
-    def test_a_retry_of_the_task_that_started_the_row_continues(self, _commands):
+    def test_a_retry_of_the_task_that_started_the_row_continues(self, commands):
         encoding = self._encoding(status="running", task_id="original")
 
-        self._deliver(encoding, task_id="original")
+        self._deliver(encoding.id, "original")
 
         self.assertEqual(Encoding.objects.get(pk=encoding.pk).status, "fail")
-
-    def test_a_requeued_row_its_original_message_started_counts_toward_the_rate_limits(self, commands):
-        encoding = self._encoding(LOST, task_dispatched=False)
-        counted_while_encoding = []
-        commands.side_effect = lambda *args, **kwargs: counted_while_encoding.append(
-            Encoding.objects.filter(pk=encoding.pk, status="running", task_dispatched=True).exists()
-        )
-
-        self._deliver(encoding, task_id="original")
-
-        self.assertEqual(counted_while_encoding, [True])

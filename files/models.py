@@ -1359,10 +1359,11 @@ class Media(models.Model):
             return False
 
         # Atomically claim the row before dispatching
+        task_id = str(uuid.uuid4())
         claimed = Encoding.objects.filter(
             id=encoding.id,
             task_dispatched=False,
-        ).update(task_dispatched=True, update_date=timezone.now())
+        ).update(task_dispatched=True, task_id=task_id, update_date=timezone.now())
         if not claimed:
             # Already claimed by another concurrent dispatch
             return False
@@ -1374,6 +1375,7 @@ class Media(models.Model):
             tasks.encode_media.apply_async(
                 args=[self.friendly_token, profile.id, encoding.id, enc_url],
                 kwargs=task_kwargs,
+                task_id=task_id,
                 priority=priority,
                 headers=inject_trace_headers({"enqueued_at": time.time()}),
             )
@@ -1384,7 +1386,7 @@ class Media(models.Model):
                 encoding.id,
             )
             capture_unexpected_exception(error)
-            Encoding.objects.filter(id=encoding.id).update(task_dispatched=False)
+            Encoding.objects.filter(id=encoding.id).update(task_dispatched=False, task_id="")
             return False
         return True
 

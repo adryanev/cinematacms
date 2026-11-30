@@ -563,8 +563,8 @@ MEDIA_ACTION_IP_HMAC_KEY = os.getenv("MEDIA_ACTION_IP_HMAC_KEY", "")
 # some times so raising this high
 RUNNING_STATE_STALE = 60 * 60 * 2
 # how many seconds a dispatched encode may wait for a worker before its message is
-# presumed lost and the row goes back to the deferred drain. No value bounds the
-# real queue wait, so encode_media runs a row once whichever message starts first.
+# presumed lost and the row goes back to the deferred drain. A message that was only
+# waiting longer is then refused by encode_media, and the encode waits for the resend.
 PENDING_STATE_STALE = 60 * 60 * 2
 
 # how many times an item need be reported
