@@ -180,6 +180,21 @@ class EncodeDeliveryTests(EncodingRowsMixin, TestCase):
         recovered.refresh_from_db()
         self.assertEqual((recovered.status, recovered.task_dispatched), ("pending", False))
 
+    def test_a_message_whose_send_raised_does_not_start_the_deferred_row(self, commands):
+        self.encode_queue.side_effect = ConnectionError("broker unavailable")
+        from_the_drain = self._encoding(task_dispatched=False)
+        failed_drain_task_id = self._dispatch_from_the_drain()
+        from_an_upload = Encoding.objects.create(media=self.media, profile=self.profile, task_dispatched=False)
+        self.assertFalse(self.media._dispatch_encoding(from_an_upload, self.profile, force=True))
+        failed_upload_task_id = self.encode_queue.call_args.kwargs.get("task_id")
+
+        for encoding, task_id in ((from_the_drain, failed_drain_task_id), (from_an_upload, failed_upload_task_id)):
+            self._deliver(encoding.id, task_id)
+
+            commands.assert_not_called()
+            encoding.refresh_from_db()
+            self.assertEqual((encoding.status, encoding.task_dispatched), ("pending", False))
+
     def test_a_message_dispatched_before_task_ids_were_recorded_encodes_its_row(self, commands):
         encoding = self._encoding()
 
@@ -227,6 +242,17 @@ class EncodeDeliveryTests(EncodingRowsMixin, TestCase):
 
         self.assertEqual(running_check["result"]["changed"], 0)
         commands.assert_called_once()
+
+    def test_a_started_encode_counts_toward_the_rate_limits_even_if_a_dispatch_marked_it_deferred(self, commands):
+        encoding = self._encoding(task_dispatched=False, task_id="original")
+        counted_while_encoding = []
+        commands.side_effect = lambda *args, **kwargs: counted_while_encoding.append(
+            Encoding.objects.filter(pk=encoding.pk, status="running", task_dispatched=True).exists()
+        )
+
+        self._deliver(encoding.id, "original")
+
+        self.assertEqual(counted_while_encoding, [True])
 
     def test_a_later_delivery_of_a_started_row_does_nothing(self, commands):
         encoding = self._encoding(status="running", task_id="original")

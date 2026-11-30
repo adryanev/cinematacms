@@ -302,8 +302,12 @@ def _claim_encoding(encoding_id, task_id):
     if task_id:
         claimable |= Q(status__in=("pending", "running"), task_id=task_id)
     # A queue wait can outlast RUNNING_STATE_STALE, so the claim restarts the heartbeat that
-    # check_running_states reads.
-    if not Encoding.objects.filter(claimable, id=encoding_id).update(status="running", update_date=timezone.now()):
+    # check_running_states reads. A rate-limited dispatch can mark a row deferred after the
+    # drain sent it, so the claim also makes the running row count toward the rate limits.
+    claimed = Encoding.objects.filter(claimable, id=encoding_id).update(
+        status="running", task_dispatched=True, update_date=timezone.now()
+    )
+    if not claimed:
         return None
     try:
         return Encoding.objects.get(id=encoding_id)
