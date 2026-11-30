@@ -406,7 +406,7 @@ CELERY_BEAT_SCHEDULE = {
         "task": "check_running_states",
         "schedule": crontab(minute="*/10"),
     },
-    # Return dispatched encodes whose message was lost from the broker to the deferred drain
+    # Send again the dispatched encodes whose message is neither at the broker nor at a worker
     "recover_lost_pending_encodings": {
         "task": "recover_lost_pending_encodings",
         "schedule": crontab(minute="*/10"),
@@ -562,10 +562,6 @@ MEDIA_ACTION_IP_HMAC_KEY = os.getenv("MEDIA_ACTION_IP_HMAC_KEY", "")
 # considered as stale...unfortunately v9 seems to not include time
 # some times so raising this high
 RUNNING_STATE_STALE = 60 * 60 * 2
-# how many seconds a dispatched encode may wait for a worker before its message is
-# presumed lost and the row goes back to the deferred drain. A message that was only
-# waiting longer is then refused by encode_media, and the encode waits for the resend.
-PENDING_STATE_STALE = 60 * 60 * 2
 
 # how many times an item need be reported
 # to get to private state automatically
