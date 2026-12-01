@@ -746,6 +746,27 @@ class FullStackContractTests(unittest.TestCase):
                 if "histogram_quantile" in target.get("expr", ""):
                     self.assertNotIn("vector(0)", target["expr"], panel["title"])
 
+    def test_the_exporters_read_the_broker_the_application_uses(self):
+        installer = (OBSERVABILITY / "install.sh").read_text()
+        start = installer.index("redis_database_number() {")
+        functions = installer[start : installer.index("prepare_application_log() {")]
+        self.assertIn('REDIS_URL="${REDIS_URL:-$(application_broker_url)}"', installer)
+
+        with tempfile.TemporaryDirectory() as directory:
+            app_env = Path(directory) / "app.env"
+            app_env.write_text("REDIS_LOCATION=redis://127.0.0.1:6379/1\nCELERY_BROKER_URL=redis://127.0.0.1:6379/1\n")
+            for name, path, broker_url in (
+                ("the broker of a running server", app_env, "redis://127.0.0.1:6379/1"),
+                ("no application environment", Path(directory) / "missing.env", "redis://127.0.0.1:6379/2"),
+            ):
+                result = subprocess.run(
+                    ["bash", "-c", f'{functions}\nAPP_ENV_FILE="$1"; application_broker_url', "bash", str(path)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.stdout, broker_url, name)
+
     def test_redis_exporter_checks_queue_keys_in_the_broker_database(self):
         installer = (OBSERVABILITY / "install.sh").read_text()
         start = installer.index("redis_database_number() {")

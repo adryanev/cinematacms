@@ -88,7 +88,7 @@ load_config() {
   INCIDENT_REFERENCE_LOOKUP_TOKEN="${INCIDENT_REFERENCE_LOOKUP_TOKEN:-}"
   POSTGRES_DSN="${POSTGRES_DSN:-postgresql://cinematacms_monitor@127.0.0.1:5432/mediacms?sslmode=disable}"
   POSTGRES_MONITOR_PASSWORD="${POSTGRES_MONITOR_PASSWORD:-}"
-  REDIS_URL="${REDIS_URL:-redis://127.0.0.1:6379/1}"
+  REDIS_URL="${REDIS_URL:-$(application_broker_url)}"
   SMTP_SMARTHOST="${SMTP_SMARTHOST:-127.0.0.1:25}"
   SMTP_FROM="${SMTP_FROM:-disabled@example.invalid}"
   SMTP_USER="${SMTP_USER:-}"
@@ -367,6 +367,16 @@ redis_database_number() {
   path="${authority_and_path#*/}"
   path="${path%%/*}"
   [[ "$path" =~ ^[0-9]+$ ]] && printf '%s' "$path" || printf '0'
+}
+
+# The exporters read the Celery queues, so they follow the broker that the application uses.
+application_broker_url() {
+  local app_env="${APP_ENV_FILE:-/etc/cinematacms/app.env}" broker_url=""
+  if [[ -r "$app_env" ]]; then
+    # shellcheck source=/dev/null
+    broker_url="$(source "$app_env"; printf '%s' "${CELERY_BROKER_URL:-}")"
+  fi
+  printf '%s' "${broker_url:-redis://127.0.0.1:6379/2}"
 }
 
 # Queues the worker units consume. cms/tests/test_celery_queues.py checks this list against
