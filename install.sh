@@ -123,6 +123,18 @@ install_postgresql() {
         fail "could not install PostgreSQL $POSTGRESQL_MAJOR_VERSION"
 }
 
+# Celery's broker shares this Redis, so a queued encode must survive a Redis
+# restart and must never be evicted to make room for cache entries.
+configure_redis_durability() {
+    local redis_conf="${CINEMATA_REDIS_CONF:-/etc/redis/redis.conf}"
+    local durability_conf="${CINEMATA_REDIS_DURABILITY_CONF:-/etc/redis/cinematacms-durability.conf}"
+    local include_line="include $durability_conf"
+
+    printf '%s\n' "appendonly yes" "appendfsync everysec" "maxmemory-policy noeviction" > "$durability_conf"
+    grep -qxF "$include_line" "$redis_conf" || printf '%s\n' "$include_line" >> "$redis_conf"
+    systemctl restart redis-server || fail "could not restart Redis with append-only persistence"
+}
+
 ensure_services_ready() {
     systemctl enable --now postgresql redis-server || \
         fail "could not start PostgreSQL and Redis"
@@ -400,6 +412,9 @@ apt-get install python3-venv python3-dev python3-virtualenv python3-pip virtuale
 
 CURRENT_STEP="PostgreSQL installation"
 install_postgresql
+
+CURRENT_STEP="Redis persistence configuration"
+configure_redis_durability
 
 CURRENT_STEP="PostgreSQL and Redis startup"
 ensure_services_ready

@@ -31,7 +31,6 @@ from cms.observability import inject_trace_headers, media_reference, start_span
 from users.models import User
 
 from .backends import FFmpegBackend
-from .encode_messages import ENCODE_QUEUE, ENCODE_TASK, EncodeMessagesUnknown, encodings_without_a_message
 from .exceptions import VideoEncodingError
 from .helpers import (
     calculate_seconds,
@@ -73,6 +72,7 @@ from .models import (
 from .query_cache import invalidate_media_cache
 from .sprites import generate_sprite_for_media
 
+encode_takeover_cache = owned_cache.bind("encode_takeover")
 hls_coordination_cache = owned_cache.bind("hls_coordination")
 popular_media_cache = owned_cache.bind("popular_media")
 report_notification_cache = owned_cache.bind("report_notification")
@@ -85,11 +85,10 @@ logger = get_task_logger(__name__)
 STALE_ENCODING_MEDIA_PER_RUN = 10
 # Outlives one media's recovery so a merge cannot start on a group being rebuilt.
 STALE_ENCODING_LOCK_SECONDS = 300
-# Bounds what one wrong reading of the broker can resend; the next run takes the rest.
-LOST_PENDING_ENCODINGS_PER_RUN = 10
-# A dispatch records its task id before the message reaches the broker, so a younger
-# dispatch may still be publishing.
-LOST_PENDING_PUBLISH_GRACE_SECONDS = 300
+# An encode that kills its worker process each time would otherwise be redelivered for good.
+MAX_REDELIVERED_TAKEOVERS = 2
+# The broker redelivers a message at the latest after its one-day visibility timeout.
+REDELIVERED_TAKEOVER_COUNT_SECONDS = 60 * 60 * 24
 
 # How long mp4hls may remux before the worker discards the partial output.
 MP4HLS_SUBPROCESS_TIMEOUT = 600
@@ -294,29 +293,46 @@ def chunkize_media(self, friendly_token, profiles, force=True):
     return True
 
 
-def _claim_encoding(encoding_id, task_id):
-    """Mark the row running for this task and return it, or None when the row is gone or another dispatch owns it.
+def _claim_encoding(encoding_id, task_id, retries, redelivered):
+    """Mark the row running for this delivery and return it, or None when the row is gone or another delivery owns it.
 
-    Each dispatch records the id of the task it sends, and recover_lost_pending_encodings replaces it
-    when it sends the row again, so a message superseded by a resend never matches. A retry keeps its
-    task id and still matches. A dispatched pending row with no task id was sent before dispatch
-    recorded ids.
+    Each dispatch records the id of the task it sends, so only that message encodes the row. Once the
+    row runs, the same id may carry on only as a retry, which counts more retries than the row records,
+    or as a broker redelivery of the attempt the row records, which happens only after the worker
+    holding the message lost it. A second
+    published copy of the message is neither, so it cannot start a second FFmpeg. A row silent for
+    RUNNING_STATE_STALE, or redelivered more than MAX_REDELIVERED_TAKEOVERS times, is left to
+    check_running_states. A dispatched pending row with no task id was sent before dispatch recorded ids.
     """
     claimable = Q(status="pending", task_dispatched=True, task_id="")
     if task_id:
-        claimable |= Q(status__in=("pending", "running"), task_id=task_id)
+        claimable |= Q(status="pending", task_id=task_id)
+        claimable |= Q(status="running", task_id=task_id, retries__lt=retries)
+        if redelivered and _count_redelivery(encoding_id, task_id, retries) <= MAX_REDELIVERED_TAKEOVERS:
+            stale_cutoff = timezone.now() - timedelta(seconds=settings.RUNNING_STATE_STALE)
+            claimable |= Q(status="running", task_id=task_id, retries=retries, update_date__gte=stale_cutoff)
     # A queue wait can outlast RUNNING_STATE_STALE, so the claim restarts the heartbeat that
     # check_running_states reads. A rate-limited dispatch can mark a row deferred after the
     # drain sent it, so the claim also makes the running row count toward the rate limits.
     claimed = Encoding.objects.filter(claimable, id=encoding_id).update(
-        status="running", task_dispatched=True, update_date=timezone.now()
+        status="running", task_dispatched=True, retries=retries, update_date=timezone.now()
     )
     if not claimed:
         return None
     try:
-        return Encoding.objects.get(id=encoding_id)
+        encoding = Encoding.objects.get(id=encoding_id)
     except Encoding.DoesNotExist:
         return None
+    # The temp file is still the previous delivery's, whose FFmpeg outlives a worker process that died
+    kill_ffmpeg_process(encoding.temp_file)
+    return encoding
+
+
+def _count_redelivery(encoding_id, task_id, retries):
+    """Count one more redelivery of this attempt and return the total."""
+    key = f"encode-takeover:{encoding_id}:{task_id}:{retries}"
+    encode_takeover_cache.add(key, 0, timeout=REDELIVERED_TAKEOVER_COUNT_SECONDS, raise_on_error=True)
+    return encode_takeover_cache.incr(key, raise_on_error=True)
 
 
 class EncodingTask(Task):
@@ -336,11 +352,13 @@ class EncodingTask(Task):
 
 
 @task(
-    name=ENCODE_TASK,
+    name="encode_media",
     base=EncodingTask,
     bind=True,
-    queue=ENCODE_QUEUE,
+    queue="long_tasks",
     soft_time_limit=settings.CELERY_SOFT_TIME_LIMIT,
+    acks_late=True,
+    reject_on_worker_lost=True,
 )
 def encode_media(
     self,
@@ -375,6 +393,7 @@ def encode_media(
 
     # TODO: if called as function, not as task, what is the value for this?
     task_id = self.request.id or None
+    redelivered = bool((self.request.delivery_info or {}).get("redelivered"))
     try:
         media = Media.objects.get(friendly_token=friendly_token)
         profile = EncodeProfile.objects.get(id=profile_id)
@@ -408,7 +427,7 @@ def encode_media(
             record_encoding_failure("duplicate chunk encoding")
             return False
         else:
-            encoding = _claim_encoding(encoding_id, task_id)
+            encoding = _claim_encoding(encoding_id, task_id, self.request.retries, redelivered)
             if encoding is None:
                 logger.info("Chunk encoding %s is gone or belongs to another dispatch; skipping task", encoding_id)
                 return False
@@ -423,7 +442,7 @@ def encode_media(
             Encoding.objects.filter(id=encoding_id).delete()
             record_encoding_failure("duplicate encoding")
             return False
-        encoding = _claim_encoding(encoding_id, task_id)
+        encoding = _claim_encoding(encoding_id, task_id, self.request.retries, redelivered)
         if encoding is None:
             logger.info("Encoding %s is gone or belongs to another dispatch; skipping task", encoding_id)
             return False
@@ -1125,9 +1144,10 @@ def check_running_states():
     """Re-encode profiles whose worker died mid-encode.
 
     A running encode saves update_date as a heartbeat, so a row silent for
-    RUNNING_STATE_STALE belongs to a dead worker. Celery acks early and does not
-    redeliver the task, so without this the row stays 'running' and holds one of
-    its owner's MAX_USER_CONCURRENT_ENCODES slots for good.
+    RUNNING_STATE_STALE belongs to a dead worker. When a whole worker dies, the
+    broker redelivers its message only after the visibility timeout, so without
+    this the row stays 'running' for a day and holds one of its owner's
+    MAX_USER_CONCURRENT_ENCODES slots.
     """
     stale_cutoff = timezone.now() - timedelta(seconds=settings.RUNNING_STATE_STALE)
     stale_pairs = (
@@ -1212,68 +1232,6 @@ def _reencode_dead_profiles(media_id, profile_ids, stale_cutoff):
         for lock_key, lock_token in held_locks:
             if chunk_finalisation_cache.get(lock_key) == lock_token:
                 chunk_finalisation_cache.delete(lock_key)
-
-
-@task(name="recover_lost_pending_encodings", queue="short_tasks")
-def recover_lost_pending_encodings():
-    """Send again the dispatched encodes whose message is neither at the broker nor at a worker.
-
-    A broker purge or restart can drop a message before a worker starts it. Its row stays
-    'pending' and dispatched, which the drain skips and the rate limits count for good. The row
-    keeps its rate-limit slot and gets a new task id, so if the first message does turn up,
-    encode_media refuses it. A run that cannot read the broker and every worker resends nothing.
-    """
-    published_before = timezone.now() - timedelta(seconds=LOST_PENDING_PUBLISH_GRACE_SECONDS)
-    dispatched = list(
-        Encoding.objects.filter(status="pending", task_dispatched=True, update_date__lt=published_before)
-        .select_related("media", "profile")
-        .order_by("update_date")
-    )
-    try:
-        lost = encodings_without_a_message(dispatched) if dispatched else []
-    except EncodeMessagesUnknown as error:
-        logger.warning("Lost-encode recovery skipped, %s", error)
-        return {"outcome": "skipped", "reason_code": "dependency_unavailable"}
-
-    lost = lost[:LOST_PENDING_ENCODINGS_PER_RUN]
-    resent = failed = 0
-    for encoding in lost:
-        try:
-            resent += _resend_lost_encoding(encoding)
-        except Exception as error:
-            logger.exception("Could not resend lost encoding %d", encoding.id)
-            capture_unexpected_exception(error)
-            failed += 1
-    return {
-        "outcome": "failed" if failed else "succeeded",
-        "reason_code": "item_errors" if failed else "none",
-        "processed": len(lost),
-        "changed": resent,
-        "failed": failed,
-    }
-
-
-def _resend_lost_encoding(encoding):
-    """Give the row a new task id and send its message, unless a worker started the row since it was read.
-
-    A send that raises leaves the new id on the row. No message carries it, so the next run finds
-    the row lost again and retries.
-    """
-    task_id = str(uuid.uuid4())
-    still_lost = Encoding.objects.filter(
-        id=encoding.id, status="pending", task_dispatched=True, task_id=encoding.task_id
-    )
-    if not still_lost.update(task_id=task_id, update_date=timezone.now()):
-        return False
-    _send_encode_media(encoding, task_id)
-    logger.warning(
-        "Resent encoding %d of %s as task %s: task %s was at neither the broker nor a worker",
-        encoding.id,
-        encoding.media.friendly_token,
-        task_id,
-        encoding.task_id or "(not recorded)",
-    )
-    return True
 
 
 @task(name="clear_sessions", queue="short_tasks")
@@ -2227,8 +2185,19 @@ def _dispatch_deferred_encodings_inner():
         if not claimed:
             continue
 
+        enc_url = settings.SSL_FRONTEND_HOST + encoding.get_absolute_url()
+        task_kwargs = {"force": True}
+        if encoding.chunk and encoding.chunk_file_path:
+            task_kwargs["chunk"] = True
+            task_kwargs["chunk_file_path"] = encoding.chunk_file_path
         try:
-            _send_encode_media(encoding, task_id)
+            encode_media.apply_async(
+                args=[encoding.media.friendly_token, encoding.profile.id, encoding.id, enc_url],
+                kwargs=task_kwargs,
+                task_id=task_id,
+                priority=encode_priority(encoding.profile),
+                headers=inject_trace_headers({"enqueued_at": time.time()}),
+            )
         except Exception as error:
             logger.exception(
                 "Drain task failed to dispatch encoding %d for %s, rolling back claim",
@@ -2246,23 +2215,3 @@ def _dispatch_deferred_encodings_inner():
     if dispatched_count:
         logger.info("Drain task dispatched %d deferred encodings", dispatched_count)
     return dispatched_count
-
-
-def _send_encode_media(encoding, task_id):
-    """Publish the encode_media message of a row that already records task_id as its dispatch."""
-    task_kwargs = {"force": True}
-    if encoding.chunk and encoding.chunk_file_path:
-        task_kwargs["chunk"] = True
-        task_kwargs["chunk_file_path"] = encoding.chunk_file_path
-    encode_media.apply_async(
-        args=[
-            encoding.media.friendly_token,
-            encoding.profile.id,
-            encoding.id,
-            settings.SSL_FRONTEND_HOST + encoding.get_absolute_url(),
-        ],
-        kwargs=task_kwargs,
-        task_id=task_id,
-        priority=encode_priority(encoding.profile),
-        headers=inject_trace_headers({"enqueued_at": time.time()}),
-    )

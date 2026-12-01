@@ -1235,7 +1235,6 @@ class CeleryAndMediaMetricTests(SimpleTestCase):
             "dispatch_deferred_encodings",
             "apply_visibility_schedules",
             "recover_stalled_chunk_groups",
-            "recover_lost_pending_encodings",
             "deliver_email",
             "recover_stale_email_deliveries",
             "cleanup_email_delivery_receipts",

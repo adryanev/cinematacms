@@ -98,8 +98,8 @@ ENCODE_PRIORITY_LATER = 6
 
 
 def encode_priority(profile):
-    """Queue the resolutions every media needs before the larger ones."""
-    if profile.resolution in settings.MINIMUM_RESOLUTIONS_TO_ENCODE:
+    """Queue the preview and the resolutions every media needs before the larger ones."""
+    if profile.extension == "gif" or profile.resolution in settings.MINIMUM_RESOLUTIONS_TO_ENCODE:
         return ENCODE_PRIORITY_FIRST
     return ENCODE_PRIORITY_LATER
 
@@ -1404,7 +1404,7 @@ class Media(models.Model):
                 if profile.extension == "gif":
                     encoding = Encoding(media=self, profile=profile, task_dispatched=False)
                     encoding.save()
-                    self._dispatch_encoding(encoding, profile, force, priority=ENCODE_PRIORITY_FIRST)
+                    self._dispatch_encoding(encoding, profile, force, priority=encode_priority(profile))
             chunked_profile_ids = [p.id for p in profiles if p.extension != "gif"]
             if chunked_profile_ids:
                 tasks.chunkize_media.delay(self.friendly_token, chunked_profile_ids, force=force)

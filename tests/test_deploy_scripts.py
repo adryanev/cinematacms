@@ -602,6 +602,32 @@ class InstallScriptTests(unittest.TestCase):
             ],
         )
 
+    def redis_durability_env(self):
+        env, command_log = self.service_env()
+        redis_conf = self.test_root / "redis.conf"
+        redis_conf.write_text("appendonly no\n# include /path/to/other.conf\n")
+        durability_conf = self.test_root / "cinematacms-durability.conf"
+        env.update({"CINEMATA_REDIS_CONF": str(redis_conf), "CINEMATA_REDIS_DURABILITY_CONF": str(durability_conf)})
+        return env, command_log, redis_conf, durability_conf
+
+    def test_redis_keeps_queued_tasks_across_a_restart_and_never_evicts_them(self):
+        env, command_log, redis_conf, durability_conf = self.redis_durability_env()
+
+        for _ in range(2):
+            result = self.run_installer_function("configure_redis_durability", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.assertEqual(
+            durability_conf.read_text().splitlines(),
+            ["appendonly yes", "appendfsync everysec", "maxmemory-policy noeviction"],
+        )
+        # Redis applies the last occurrence of a directive, so the include must come after the stock settings
+        self.assertEqual(
+            redis_conf.read_text().splitlines(),
+            ["appendonly no", "# include /path/to/other.conf", f"include {durability_conf}"],
+        )
+        self.assertEqual(command_log.read_text().splitlines(), ["systemctl restart redis-server"] * 2)
+
     def test_service_readiness_fails_when_postgres_does_not_start(self):
         env, _ = self.service_env(postgres_exit="1")
 

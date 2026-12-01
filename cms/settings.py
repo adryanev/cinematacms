@@ -406,11 +406,6 @@ CELERY_BEAT_SCHEDULE = {
         "task": "check_running_states",
         "schedule": crontab(minute="*/10"),
     },
-    # Send again the dispatched encodes whose message is neither at the broker nor at a worker
-    "recover_lost_pending_encodings": {
-        "task": "recover_lost_pending_encodings",
-        "schedule": crontab(minute="*/10"),
-    },
     # clear expired sessions, every sunday 1.01am. By default Django has 2week expire date
     "clear_sessions": {
         "task": "clear_sessions",

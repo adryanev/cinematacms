@@ -1,0 +1,101 @@
+"""Resend the dispatched encodes whose message a deliberate broker purge removed."""
+
+import base64
+import json
+
+from django.core.management.base import BaseCommand, CommandError
+
+from cms import celery_app
+from cms.redis_telemetry import BrokerSnapshotTooLarge, observability_redis
+from files.models import Encoding, encode_priority
+from files.tasks import encode_media
+
+# Every worker is stopped, so the queue holds only what the web processes sent since the purge
+BROKER_MESSAGES_READ = 10000
+WORKER_PING_TIMEOUT_SECONDS = 2
+ENCODING_ID_ARG = 2
+
+
+class Command(BaseCommand):
+    help = (
+        "With every Celery worker stopped after a broker purge, list or resend the dispatched encodes "
+        "that have no message at the broker"
+    )
+
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--resend",
+            action="store_true",
+            help="Resend the lost encodes. Without this flag the command is a dry run.",
+        )
+
+    def handle(self, *args, **options):
+        answering = celery_app.control.ping(timeout=WORKER_PING_TIMEOUT_SECONDS)
+        if answering:
+            names = sorted(name for reply in answering for name in reply)
+            raise CommandError(f"Stop every Celery worker first; these still answer: {', '.join(names)}")
+
+        # Rows are read before the broker: a dispatch records its task id before it publishes,
+        # so a message published after the broker read belongs to a row this command already saw.
+        dispatched = list(
+            Encoding.objects.filter(status="pending", task_dispatched=True)
+            .select_related("media", "profile")
+            .order_by("add_date")
+        )
+        queued_task_ids, queued_encoding_ids = _queued_encode_messages()
+        # A row dispatched before dispatch recorded task ids can only be matched by the row id its message carries
+        lost = [
+            encoding
+            for encoding in dispatched
+            if (encoding.task_id not in queued_task_ids if encoding.task_id else encoding.id not in queued_encoding_ids)
+        ]
+
+        if not options["resend"]:
+            for encoding in lost:
+                self.stdout.write(
+                    f"encoding={encoding.id} media={encoding.media.friendly_token} action=would_resend result=dry_run"
+                )
+            self.stdout.write(f"lost={len(lost)} resent=0 deferred=0 mode=dry_run")
+            return
+
+        # Lost rows still count toward the rate limits, so every one is released before any is sent
+        released = [
+            encoding
+            for encoding in lost
+            if Encoding.objects.filter(
+                id=encoding.id, status="pending", task_dispatched=True, task_id=encoding.task_id
+            ).update(task_dispatched=False, task_id="")
+        ]
+        resent = 0
+        for encoding in released:
+            chunk_kwargs = (
+                {"chunk": True, "chunk_file_path": encoding.chunk_file_path}
+                if encoding.chunk and encoding.chunk_file_path
+                else {}
+            )
+            sent = encoding.media._dispatch_encoding(
+                encoding, encoding.profile, force=True, priority=encode_priority(encoding.profile), **chunk_kwargs
+            )
+            resent += sent
+            result = "resent" if sent else "deferred"
+            self.stdout.write(
+                f"encoding={encoding.id} media={encoding.media.friendly_token} action=resend result={result}"
+            )
+        self.stdout.write(f"lost={len(lost)} resent={resent} deferred={len(released) - resent} mode=resend")
+
+
+def _queued_encode_messages():
+    """Return the task ids and encoding ids of the encode_media messages queued or delivered but unacknowledged."""
+    try:
+        payloads = observability_redis.unacknowledged_messages(encode_media.queue, BROKER_MESSAGES_READ)
+    except BrokerSnapshotTooLarge as error:
+        raise CommandError(str(error)) from error
+    task_ids = set()
+    encoding_ids = set()
+    for payload in payloads:
+        if payload["headers"].get("task") != encode_media.name:
+            continue
+        task_ids.add(payload["headers"]["id"])
+        encode_args = json.loads(base64.b64decode(payload["body"]))[0]
+        encoding_ids.add(encode_args[ENCODING_ID_ARG])
+    return task_ids, encoding_ids

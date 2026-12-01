@@ -279,6 +279,61 @@ the `sudo` `PATH` holds an old Node.js. Remove that install before you deploy.
 The deploy runs `npm ci`, which installs from the lockfile and does not rewrite
 it, so the npm that the new Node.js bundles is enough.
 
+### Make the Celery broker durable on an existing server
+
+Celery keeps its queues in the same Redis as the cache. A worker acknowledges an
+encode only after the encode ends, so the message stays in Redis until then. A
+worker process that dies gets its encode back at once. When a whole worker
+dies, its unacknowledged message returns after the one-day visibility timeout,
+and `check_running_states` re-encodes the row first, once it has been silent for
+`RUNNING_STATE_STALE`. Both depend on Redis keeping the message. `install.sh`
+configures Redis to write every change
+to an append-only file (`appendonly yes`, `appendfsync everysec`) and to refuse
+writes at a memory limit instead of evicting keys (`maxmemory-policy
+noeviction`). A server installed before this change runs the stock Ubuntu Redis,
+which loses up to its last snapshot interval of queued tasks on a restart.
+
+Run these steps once on each existing server. Turn on the append-only file
+while Redis runs, before you change the configuration file. When Redis starts
+with `appendonly yes` and no append-only file, it starts empty and the queued
+tasks are gone.
+
+```bash
+redis-cli CONFIG GET maxmemory
+redis-cli CONFIG SET appendonly yes
+redis-cli INFO persistence | grep -E '^(aof_rewrite_in_progress|aof_last_bgrewrite_status):'
+```
+
+Repeat the last command until it shows `aof_rewrite_in_progress:0` and
+`aof_last_bgrewrite_status:ok`. A `maxmemory` of `0` means no limit. With a
+limit set, `noeviction` makes cache and queue writes fail once Redis reaches the
+limit, so raise the limit if the server runs near it. Then set the remaining
+options and keep all three in the configuration file:
+
+```bash
+redis-cli CONFIG SET appendfsync everysec
+redis-cli CONFIG SET maxmemory-policy noeviction
+printf '%s\n' "appendonly yes" "appendfsync everysec" "maxmemory-policy noeviction" |
+  sudo tee /etc/redis/cinematacms-durability.conf
+grep -qxF 'include /etc/redis/cinematacms-durability.conf' /etc/redis/redis.conf ||
+  echo 'include /etc/redis/cinematacms-durability.conf' | sudo tee -a /etc/redis/redis.conf
+sudo systemctl restart redis-server
+redis-cli CONFIG GET appendonly
+redis-cli CONFIG GET maxmemory-policy
+```
+
+The restart loads the append-only file, so the queued tasks remain. A running
+encode keeps running while its worker reconnects. Add the
+connection options of the server's `REDIS_LOCATION` to `redis-cli` when Redis
+does not listen on its default local port.
+
+### Resend encodes after a broker purge
+
+A purge of the Celery queues removes the messages of encodes that were waiting.
+Their rows stay pending and dispatched, so nothing sends them again. Follow
+[Resend lost encodes after a broker purge](../docs/admin-guides/lost-encode-resend.md)
+after every deliberate purge.
+
 ## Upgrade a server from Ubuntu 22.04 to 24.04
 
 This procedure moves an existing server to Ubuntu 24.04 with
