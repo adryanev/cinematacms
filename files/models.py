@@ -155,8 +155,14 @@ def original_media_file_path(instance, filename):
     return settings.MEDIA_UPLOAD_DIR + f"user/{instance.user.username}/{file_name}"
 
 
+STORED_ENCODING_TOKEN_LENGTH = 12
+
+
 def encoding_media_file_path(instance, filename):
-    file_name = f"{instance.media.uid.hex}.{helpers.get_file_name(filename)}"
+    # Storage gives the path of a missing file to the next file of that name, and the row that
+    # still names the path removes it later. A token per stored file keeps every path to one row.
+    stored_file_token = uuid.uuid4().hex[:STORED_ENCODING_TOKEN_LENGTH]
+    file_name = f"{instance.media.uid.hex}.{stored_file_token}.{helpers.get_file_name(filename)}"
     return settings.MEDIA_ENCODING_DIR + f"{instance.profile.id}/{instance.media.user.username}/{file_name}"
 
 
@@ -3375,6 +3381,22 @@ def encoding_file_save(sender, instance, created, **kwargs):
             return
 
 
+def _remove_encoding_file_no_row_plays(media_id, stored_path):
+    """Remove the file of a deleted encoding, unless a row of the media still names it.
+
+    A row names its file relative to MEDIA_ROOT, and a row saved by an older release by its absolute path.
+    """
+    names_of_the_file = [stored_path, os.path.relpath(stored_path, settings.MEDIA_ROOT)]
+    if Encoding.objects.filter(media_id=media_id, media_file__in=names_of_the_file).exists():
+        logger.info(
+            "media=%s file=%s operation=remove_encoding_file result=skipped reason=row_still_names_file",
+            media_id,
+            stored_path,
+        )
+        return
+    helpers.rm_file(stored_path)
+
+
 @receiver(post_delete, sender=Encoding)
 def encoding_file_delete(sender, instance, **kwargs):
     """
@@ -3384,7 +3406,10 @@ def encoding_file_delete(sender, instance, **kwargs):
     A delete that rolls back brings the row back, so the file goes only when the delete commits.
     """
     if instance.media_file:
-        transaction.on_commit(partial(helpers.rm_file, instance.media_file.path), using=kwargs.get("using"))
+        transaction.on_commit(
+            partial(_remove_encoding_file_no_row_plays, instance.media_id, instance.media_file.path),
+            using=kwargs.get("using"),
+        )
         if not instance.chunk:
             instance.media.post_encode_actions(encoding=instance, action="delete")
     if instance.chunk and instance.chunk_file_path and not _suppress_chunk_cleanup_scheduling.get():

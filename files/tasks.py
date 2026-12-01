@@ -367,8 +367,8 @@ def _publish_output_if_owned(encoding, output, name, *fields):
     failure leaves the rendition that plays. The replaced file goes when the transaction commits.
     Output that is not published is removed, because no row points at it.
     """
-    encoding.status = "success"
     encoding.media_file.save(content=output, name=name, save=False)
+    encoding.status = "success"
     published = False
     try:
         with transaction.atomic():
@@ -413,7 +413,10 @@ class EncodingTask(Task):
     @staticmethod
     def _fail_encoding(encoding):
         kill_ffmpeg_process(encoding.temp_file)
-        published = encoding.status == "success"
+        # The instance holds what the task meant to write, so the stored row says whether it published
+        published = Encoding.objects.filter(
+            id=encoding.id, status="success", task_id=encoding.task_id, retries=encoding.retries
+        ).exists()
         if published and not encoding.chunk:
             # The rendition is stored and replaced the earlier one, so it stays; only the steps after its save failed
             encoding.media.post_encode_actions()
@@ -500,6 +503,8 @@ def encode_media(
             redelivered,
         )
         return False
+    # on_failure fails the claimed row when anything below raises
+    self.encoding = encoding
 
     # break logic with chunk True/False
     if chunk:
@@ -601,9 +606,6 @@ def encode_media(
             _log_lost_ownership(encoding)
             return False
 
-        # binding these, so they are available on on_failure
-        self.encoding = encoding
-        self.media = media
         # can be one-pass or two-pass
         for ffmpeg_command in ffmpeg_commands:
             ffmpeg_command = [str(s) for s in ffmpeg_command]

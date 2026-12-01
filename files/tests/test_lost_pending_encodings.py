@@ -928,3 +928,124 @@ class OwnedRowTests(StoredPreviewMixin, TestCase):
             self._deliver(encoding)
 
         self.assertEqual(stopped_when_the_retry_was_sent, [[True]])
+
+
+def write_the_rendition(*args, output_filename, **kwargs):
+    Path(output_filename).write_bytes(b"encoded")
+    return [["ffmpeg"]]
+
+
+class StoredRenditionMixin(StoredPreviewMixin):
+    """Encodes that run as a worker runs them, failure handler included, with an FFmpeg that writes its output."""
+
+    def setUp(self):
+        super().setUp()
+        FfmpegStandIn.started = []
+        FfmpegStandIn.while_running = None
+        for boundary in (
+            patch("files.tasks.kill_ffmpeg_process"),
+            patch("files.tasks.create_hls.delay"),
+            patch("files.tasks.media_file_info", return_value={"is_video": True}),
+            patch("files.tasks.FFmpegBackend", FfmpegStandIn),
+            patch("files.tasks.produce_ffmpeg_commands", side_effect=write_the_rendition),
+        ):
+            boundary.start()
+            self.addCleanup(boundary.stop)
+
+    def _encode(self, encoding, **kwargs):
+        return tasks.encode_media.apply(
+            args=[self.media.friendly_token, encoding.profile_id, encoding.id, "url"],
+            kwargs=kwargs,
+            task_id=encoding.task_id,
+        )
+
+    def _status(self, encoding):
+        return Encoding.objects.get(pk=encoding.pk).status
+
+
+class StoredRenditionFileTests(StoredRenditionMixin, TestCase):
+    """The file of a rendition belongs to one row, and goes only when no row plays it."""
+
+    def test_a_replacement_keeps_its_output_when_the_file_it_replaces_is_missing(self):
+        replaced = self._encoding(task_id="first")
+        self._encode(replaced)
+        missing_file = Encoding.objects.get(pk=replaced.pk).media_file
+        Path(missing_file.path).unlink()
+        replacement = self._encoding(task_id="forced")
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self._encode(replacement)
+
+        (rendition,) = Encoding.objects.filter(profile=self.profile, status="success")
+        self.assertEqual(rendition.pk, replacement.pk)
+        self.assertNotEqual(rendition.media_file.name, missing_file.name)
+        self.assertEqual(Path(rendition.media_file.path).read_bytes(), b"encoded")
+
+    def test_a_deleted_row_leaves_a_file_that_another_row_still_plays(self):
+        kept = self._encoding(status="success")
+        kept.media_file.save("shared.mp4", ContentFile(b"encoded"))
+        stored = Path(kept.media_file.path)
+        rows_by_stored_name = {
+            "the relative name": kept.media_file.name,
+            "the absolute path of rows saved by older releases": str(stored),
+        }
+        for stored_as, name in rows_by_stored_name.items():
+            with self.subTest(stored_as=stored_as):
+                same_file = self._encoding(status="success", media_file=name)
+
+                with self.captureOnCommitCallbacks(execute=True):
+                    same_file.delete()
+
+                self.assertTrue(stored.is_file())
+
+        with self.captureOnCommitCallbacks(execute=True):
+            kept.delete()
+
+        self.assertFalse(stored.is_file())
+
+
+class EncodeFailureHandlerTests(StoredRenditionMixin, TestCase):
+    """A task that raises fails the row it claimed, unless the row already holds a published rendition."""
+
+    def _storage_is_full(self):
+        return patch.object(Encoding._meta.get_field("media_file").storage, "save", side_effect=OSError("disk full"))
+
+    def test_an_encode_whose_output_cannot_be_stored_fails_its_row(self):
+        encoding = self._encoding(task_id="original")
+
+        with self._storage_is_full():
+            self._encode(encoding)
+
+        self.assertEqual(self._status(encoding), "fail")
+
+    def test_a_preview_whose_output_cannot_be_stored_fails_its_row(self):
+        encoding = self._encoding(profile=self.preview, task_id="original")
+
+        with patch("files.tasks.run_command", side_effect=write_the_preview), self._storage_is_full():
+            self._encode(encoding)
+
+        self.assertEqual(self._status(encoding), "fail")
+
+    def test_a_preview_that_raises_before_its_ffmpeg_starts_fails_its_row(self):
+        encoding = self._encoding(profile=self.preview, task_id="original")
+
+        with patch("files.tasks.create_temp_file", side_effect=OSError("no space left on device")):
+            self._encode(encoding)
+
+        self.assertEqual(self._status(encoding), "fail")
+
+    def test_a_failure_after_the_rendition_is_published_keeps_it(self):
+        encoding = self._encoding(task_id="original")
+
+        with patch.object(Encoding, "save", side_effect=DatabaseError("connection lost")):
+            self._encode(encoding)
+
+        self.assertEqual(self._status(encoding), "success")
+
+    def test_a_published_chunk_whose_merge_raises_fails(self):
+        chunk = self._encoding(task_id="original", chunk=True, chunk_file_path="/chunks/part-0.mkv")
+
+        with patch.object(Encoding, "save", side_effect=DatabaseError("connection lost")):
+            self._encode(chunk, chunk=True, chunk_file_path=chunk.chunk_file_path)
+
+        self.assertEqual(self._status(chunk), "fail")
