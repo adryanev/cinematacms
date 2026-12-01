@@ -88,7 +88,7 @@ load_config() {
   INCIDENT_REFERENCE_LOOKUP_TOKEN="${INCIDENT_REFERENCE_LOOKUP_TOKEN:-}"
   POSTGRES_DSN="${POSTGRES_DSN:-postgresql://cinematacms_monitor@127.0.0.1:5432/mediacms?sslmode=disable}"
   POSTGRES_MONITOR_PASSWORD="${POSTGRES_MONITOR_PASSWORD:-}"
-  REDIS_URL="${REDIS_URL:-$(application_broker_url)}"
+  REDIS_URL="${REDIS_URL:-}"
   SMTP_SMARTHOST="${SMTP_SMARTHOST:-127.0.0.1:25}"
   SMTP_FROM="${SMTP_FROM:-disabled@example.invalid}"
   SMTP_USER="${SMTP_USER:-}"
@@ -370,13 +370,15 @@ redis_database_number() {
 }
 
 # The exporters read the Celery queues, so they follow the broker that the application uses.
-application_broker_url() {
-  local app_env="${APP_ENV_FILE:-/etc/cinematacms/app.env}" broker_url=""
-  if [[ -r "$app_env" ]]; then
-    # shellcheck source=/dev/null
-    broker_url="$(source "$app_env"; printf '%s' "${CELERY_BROKER_URL:-}")"
-  fi
-  printf '%s' "${broker_url:-redis://127.0.0.1:6379/2}"
+# Exporters on another database report empty queues, so the installer stops when it cannot tell.
+follow_application_broker() {
+  [[ -z "$REDIS_URL" ]] || return 0
+  local app_env="${APP_ENV_FILE:-/etc/cinematacms/app.env}"
+  local set_one="set CELERY_BROKER_URL there, or REDIS_URL in the observability environment file"
+  [[ -r "$app_env" ]] || fail "cannot read ${app_env} to find the Celery broker; ${set_one}"
+  # shellcheck source=/dev/null
+  REDIS_URL="$(source "$app_env"; printf '%s' "${CELERY_BROKER_URL:-}")"
+  [[ -n "$REDIS_URL" ]] || fail "${app_env} names no Celery broker; ${set_one}"
 }
 
 # Queues the worker units consume. cms/tests/test_celery_queues.py checks this list against
@@ -884,6 +886,7 @@ main() {
   parse_args "$@"
   [[ "$(id -u)" -eq 0 ]] || fail "run as root"
   load_config
+  follow_application_broker
   require_managed_application_mode
   if [[ "$VERIFY_ONLY" -eq 0 ]]; then
     DEBIAN_FRONTEND=noninteractive apt-get update

@@ -747,25 +747,59 @@ class FullStackContractTests(unittest.TestCase):
                     self.assertNotIn("vector(0)", target["expr"], panel["title"])
 
     def test_the_exporters_read_the_broker_the_application_uses(self):
-        installer = (OBSERVABILITY / "install.sh").read_text()
-        start = installer.index("redis_database_number() {")
-        functions = installer[start : installer.index("prepare_application_log() {")]
-        self.assertIn('REDIS_URL="${REDIS_URL:-$(application_broker_url)}"', installer)
-
         with tempfile.TemporaryDirectory() as directory:
             app_env = Path(directory) / "app.env"
             app_env.write_text("REDIS_LOCATION=redis://127.0.0.1:6379/1\nCELERY_BROKER_URL=redis://127.0.0.1:6379/1\n")
-            for name, path, broker_url in (
-                ("the broker of a running server", app_env, "redis://127.0.0.1:6379/1"),
-                ("no application environment", Path(directory) / "missing.env", "redis://127.0.0.1:6379/2"),
+
+            followed = self.exporter_redis_url(app_env)
+            explicit = self.exporter_redis_url(app_env, redis_url="redis://queues.example:6379/7")
+
+        self.assertEqual((followed.returncode, followed.stdout), (0, "redis://127.0.0.1:6379/1"), followed.stderr)
+        self.assertEqual((explicit.returncode, explicit.stdout), (0, "redis://queues.example:6379/7"), explicit.stderr)
+
+    def test_the_installer_stops_when_it_cannot_tell_which_broker_the_application_uses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            written_by_an_older_release = Path(directory) / "app.env"
+            written_by_an_older_release.write_text("REDIS_LOCATION=redis://127.0.0.1:6379/4\n")
+            for name, app_env in (
+                ("an application environment that names only the cache", written_by_an_older_release),
+                ("no application environment", Path(directory) / "missing.env"),
             ):
-                result = subprocess.run(
-                    ["bash", "-c", f'{functions}\nAPP_ENV_FILE="$1"; application_broker_url', "bash", str(path)],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.stdout, broker_url, name)
+                with self.subTest(name):
+                    result = self.exporter_redis_url(app_env)
+
+                    self.assertEqual((result.returncode, result.stdout), (1, ""))
+                    self.assertIn("CELERY_BROKER_URL", result.stderr)
+                    self.assertIn("REDIS_URL", result.stderr)
+
+    def test_the_installer_finds_the_broker_before_it_writes_or_verifies_anything(self):
+        installer = (OBSERVABILITY / "install.sh").read_text()
+        main = installer[installer.index("\nmain() {") :]
+
+        self.assertLess(main.index("load_config"), main.index("follow_application_broker"))
+        self.assertLess(main.index("follow_application_broker"), main.index('if [[ "$VERIFY_ONLY" -eq 0 ]]'))
+
+    def exporter_redis_url(self, app_env, redis_url=""):
+        """Load the installer's configuration as main does, and print the Redis URL its exporters get."""
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; load_config; follow_application_broker; printf "%s" "$REDIS_URL"',
+                "bash",
+                str(OBSERVABILITY / "install.sh"),
+            ],
+            env={
+                **os.environ,
+                "APP_ENV_FILE": str(app_env),
+                "REDIS_URL": redis_url,
+                "INCIDENT_REFERENCE_LOOKUP_TOKEN": "token",
+                "GRAFANA_API_TOKEN": "token",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
     def test_redis_exporter_checks_queue_keys_in_the_broker_database(self):
         installer = (OBSERVABILITY / "install.sh").read_text()
