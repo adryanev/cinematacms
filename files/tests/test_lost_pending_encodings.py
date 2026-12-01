@@ -730,7 +730,9 @@ class StoredPreviewMixin(EncodingRowsMixin):
 
     def _stored_files(self):
         return sorted(
-            str(path.relative_to(settings.MEDIA_ROOT)) for path in Path(settings.MEDIA_ROOT).rglob("*") if path.is_file()
+            str(path.relative_to(settings.MEDIA_ROOT))
+            for path in Path(settings.MEDIA_ROOT).rglob("*")
+            if path.is_file()
         )
 
 
@@ -745,9 +747,7 @@ class ReplacedRenditionTests(StoredPreviewMixin, TestCase):
         self.replacement = self._encoding(profile=self.preview, task_id="forced")
 
     def _renditions(self):
-        return list(
-            Encoding.objects.filter(profile=self.preview, status="success").values_list("id", "media_file")
-        )
+        return list(Encoding.objects.filter(profile=self.preview, status="success").values_list("id", "media_file"))
 
     def test_a_failure_while_the_rendition_is_replaced_keeps_it_and_stores_nothing_new(self, hls):
         playable_before = [(self.playable.id, self.playable.media_file.name)]
@@ -768,6 +768,22 @@ class ReplacedRenditionTests(StoredPreviewMixin, TestCase):
 
         self.assertEqual(self._renditions(), playable_before)
         self.assertEqual(self._stored_files(), [self.playable.media_file.name])
+
+    @patch("files.tasks.kill_ffmpeg_process")
+    def test_a_task_that_fails_while_the_rendition_is_replaced_fails_its_own_row(self, kill_ffmpeg, hls):
+        claimed = tasks._claim_encoding(self.replacement.id, "forced", 0)
+        with (
+            patch("files.tasks.Encoding.objects.filter", side_effect=DatabaseError("connection lost")),
+            self.assertRaises(DatabaseError),
+        ):
+            tasks._publish_output_if_owned(claimed, ContentFile(ONE_PIXEL_GIF), "replacement.gif")
+        tasks.encode_media.encoding = claimed
+        self.addCleanup(vars(tasks.encode_media).pop, "encoding", None)
+
+        tasks.encode_media.on_failure(DatabaseError("connection lost"), "forced", [], {}, None)
+
+        self.assertEqual(Encoding.objects.get(pk=self.replacement.pk).status, "fail")
+        self.assertEqual(self._renditions(), [(self.playable.id, self.playable.media_file.name)])
 
     def test_the_replaced_file_goes_once_the_new_rendition_is_published(self, hls):
         with (

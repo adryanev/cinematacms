@@ -381,6 +381,8 @@ def _publish_output_if_owned(encoding, output, name, *fields):
     finally:
         if not published:
             encoding.media_file.delete(save=False)
+            encoding.media_file = ""
+            encoding.status = "running"
     if not published:
         _log_lost_ownership(encoding)
         return False
