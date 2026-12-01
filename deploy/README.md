@@ -282,12 +282,14 @@ it, so the npm that the new Node.js bundles is enough.
 ### Make the Celery broker durable on an existing server
 
 Celery keeps its queues in the same Redis as the cache. A worker acknowledges an
-encode only after the encode ends, so the message stays in Redis until then. A
-worker process that dies gets its encode back at once. When a whole worker
-dies, its unacknowledged message returns after the one-day visibility timeout,
-and `check_running_states` re-encodes the row first, once it has been silent for
-`RUNNING_STATE_STALE`. Both depend on Redis keeping the message. `install.sh`
-configures Redis to write every change
+encode only after the encode ends, so the message stays in Redis until then.
+When a worker dies during an encode, Redis delivers the message again, at once
+for a dead worker process and after the one-day visibility timeout for a dead
+host. That second delivery does not start the encode: its row is still
+`running`, and no worker can prove that the first one is dead.
+`check_running_states` re-encodes the row once it has been silent for
+`RUNNING_STATE_STALE`. A message that waits in the queue depends on Redis
+keeping it. `install.sh` configures Redis to write every change
 to an append-only file (`appendonly yes`, `appendfsync everysec`) and to refuse
 writes at a memory limit instead of evicting keys (`maxmemory-policy
 noeviction`). A server installed before this change runs the stock Ubuntu Redis,
@@ -313,10 +315,11 @@ save runs, Redis only schedules the rewrite, and `aof_rewrite_in_progress`
 shows `0` before the file holds the queue. If the status is `err`, read the
 Redis log, fix the cause, and run `CONFIG SET appendonly yes` again.
 
-A `maxmemory` of `0` means no limit. With a
-limit set, `noeviction` makes cache and queue writes fail once Redis reaches the
-limit, so raise the limit if the server runs near it. Then set the remaining
-options and keep all three in the configuration file:
+A `maxmemory` of `0` means no limit, and the stock Ubuntu Redis sets none. With
+a limit set, `noeviction` makes Redis reject cache and queue writes once it
+reaches the limit, where the earlier policy evicted keys instead. Raise or
+remove the limit if the server runs near it. Then set the remaining options and
+keep all three in the configuration file:
 
 ```bash
 redis-cli CONFIG SET appendfsync everysec
@@ -334,6 +337,80 @@ The restart loads the append-only file, so the queued tasks remain. A running
 encode keeps running while its worker reconnects. Add the
 connection options of the server's `REDIS_LOCATION` to `redis-cli` when Redis
 does not listen on its default local port.
+
+### Move the Celery queues to their own Redis database
+
+A cache clear flushes the whole Redis database of the cache, so queues kept in
+that database go with it. A new server keeps the cache in database 1 and the
+queues in database 2. A server that already runs keeps its queues where its
+workers read them: `deploy/apply-release-config.sh` writes the current location
+to `/etc/cinematacms/app.env` as `CELERY_BROKER_URL` and never moves it.
+
+Move the queues by hand, at a time when no encode runs. A message left in the
+old database is stranded, because no worker reads that database after the
+switch. The steps use the default local Redis; change the database numbers and
+add connection options to match the server.
+
+1. Set the new location in `/etc/cinematacms/app.env`:
+
+   ```bash
+   CELERY_BROKER_URL=redis://127.0.0.1:6379/2
+   ```
+
+2. Restart the processes that send tasks. They now send to the new database,
+   where the tasks wait until step 4:
+
+   ```bash
+   sudo systemctl restart mediacms celery_beat
+   ```
+
+3. Wait until the workers have emptied the old database. Repeat these commands
+   until the first prints nothing and the second prints `0`:
+
+   ```bash
+   redis-cli -n 1 --scan --pattern '*_tasks*' | grep -v '^_kombu\.binding\.'
+   redis-cli -n 1 HLEN unacked
+   ```
+
+   A queue name printed by the first command still holds messages. A count from
+   the second command is the tasks that run now.
+
+4. Restart the workers, which then read the new database:
+
+   ```bash
+   sudo systemctl restart celery_long celery_short celery_whisper celery_email
+   ```
+
+5. Run the two commands of step 3 once more. A worker that finished a task
+   between step 3 and step 4 can have sent a follow-up task to the old
+   database. If a queue name appears, set `CELERY_BROKER_URL` back, restart
+   every unit of steps 2 and 4, and start again from step 1.
+
+6. When the full observability stack is installed, set `REDIS_URL` in its
+   environment file to the new location, or remove the line so that it follows
+   `app.env`. Then run `deploy/observability/install.sh` again with that file.
+   Until then the queue depth panels read the old database and show empty
+   queues.
+
+To roll back, repeat the steps with the two database numbers exchanged.
+
+### Stop the old workers before the new ones start
+
+Run this once, on the deploy that brings in the durable broker. A worker of the
+earlier release acknowledges an encode when it starts it, and it does not check
+which delivery owns the row. While such a worker and a new worker read the same
+queue, the two can run one encode twice. Stop every worker of the earlier
+release, on every host, and let it finish or give up its task before a worker
+of the new release starts:
+
+```bash
+sudo systemctl stop celery_long celery_short celery_whisper celery_email
+redis-cli -n 1 HLEN unacked
+```
+
+Use the database number of the server's `CELERY_BROKER_URL`. Deploy the release
+when the second command prints `0`, and let the deploy start the workers. The
+queued messages stay in Redis and the new workers take them.
 
 ### Resend encodes after a broker purge
 
