@@ -1818,6 +1818,28 @@ class ApplyReleaseConfigTests(unittest.TestCase):
         self.assertIn("SENTRY_DSN=http://public@127.0.0.1:8001/1", app_env)
         self.assertNotIn("SENTRY_RELEASE", app_env)
 
+    def test_a_new_server_keeps_its_queued_tasks_out_of_the_cache_database(self):
+        result, app_env = self.render_app_env("")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("REDIS_LOCATION=redis://127.0.0.1:6379/1\n", app_env)
+        self.assertIn("CELERY_BROKER_URL=redis://127.0.0.1:6379/2\n", app_env)
+
+    def test_a_running_server_keeps_its_queued_tasks_in_the_database_its_workers_read(self):
+        broker_by_existing_app_env = {
+            "SECRET_KEY=kept\n": "redis://127.0.0.1:6379/1",
+            "REDIS_LOCATION=redis://cache.example:6379/4\n": "redis://cache.example:6379/4",
+            "REDIS_LOCATION=redis://127.0.0.1:6379/1\nCELERY_BROKER_URL=redis://127.0.0.1:6379/2\n": (
+                "redis://127.0.0.1:6379/2"
+            ),
+        }
+        for existing, broker_url in broker_by_existing_app_env.items():
+            with self.subTest(existing=existing):
+                result, app_env = self.render_app_env(existing)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"CELERY_BROKER_URL={broker_url}\n", app_env)
+
     def test_celery_pools_keep_their_sizes_and_options_without_an_override(self):
         released = {
             "long": ("4", ["-Ofair", "--prefetch-multiplier=1"]),

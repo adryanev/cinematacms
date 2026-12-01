@@ -1,10 +1,15 @@
+import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from django.conf import settings
 from django.test import SimpleTestCase
 
 from cms.celery import app
+from cms.runtime_config import broker_url_beside_cache
 
 DEPLOY_DIR = Path(settings.BASE_DIR) / "deploy"
 WORKER_QUEUE = re.compile(r'^Environment=CELERY_QUEUE="([^"]+)"', re.MULTILINE)
@@ -40,3 +45,73 @@ class CeleryQueueContractTests(SimpleTestCase):
     def test_broker_keeps_the_key_names_the_queue_reader_assumes(self):
         renaming_options = {"global_keyprefix", "unacked_key", "sep", "priority_steps"}
         self.assertEqual(renaming_options & set(app.conf.broker_transport_options), set())
+
+
+PRINT_REDIS_URLS = (
+    "import json; from cms import settings as loaded; "
+    "print(json.dumps({'cache': loaded.REDIS_LOCATION, 'broker': loaded.CELERY_BROKER_URL}))"
+)
+
+
+def redis_urls_of_settings_loaded_with(REDIS_LOCATION, CELERY_BROKER_URL="") -> dict:
+    """Load the settings module in a fresh interpreter with these Redis URLs.
+
+    An empty broker URL counts as unset, and stops a local .env file from setting one.
+    """
+    loaded = subprocess.run(
+        [sys.executable, "-c", PRINT_REDIS_URLS],
+        env={
+            **os.environ,
+            "SECRET_KEY": "test",
+            "REDIS_LOCATION": REDIS_LOCATION,
+            "CELERY_BROKER_URL": CELERY_BROKER_URL,
+        },
+        cwd=settings.BASE_DIR,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if loaded.returncode:
+        raise AssertionError(loaded.stderr)
+    return json.loads(loaded.stdout)
+
+
+class BrokerDatabaseTests(SimpleTestCase):
+    """Clearing the cache database must not remove the queued tasks, so the broker has a database of its own."""
+
+    def test_the_default_broker_is_the_cache_redis_with_the_next_database(self):
+        broker_by_cache = {
+            "redis://127.0.0.1:6379/1": "redis://127.0.0.1:6379/2",
+            "redis://127.0.0.1:6379": "redis://127.0.0.1:6379/1",
+            "redis://127.0.0.1:6379/": "redis://127.0.0.1:6379/1",
+            "rediss://:secret@cache.example:6380/3?timeout=5": "rediss://:secret@cache.example:6380/4?timeout=5",
+            "redis://127.0.0.1:6379/15": "redis://127.0.0.1:6379/0",
+        }
+        for cache_url, broker_url in broker_by_cache.items():
+            with self.subTest(cache_url=cache_url):
+                self.assertEqual(broker_url_beside_cache(cache_url), broker_url)
+
+    def test_a_cache_url_with_no_database_number_in_its_path_gives_no_default_broker(self):
+        for cache_url in (
+            "unix:///run/redis/redis.sock?db=1",
+            "redis://127.0.0.1:6379/cache",
+            "redis://127.0.0.1:6379/1?db=3",
+        ):
+            with self.subTest(cache_url=cache_url), self.assertRaises(ValueError):
+                broker_url_beside_cache(cache_url)
+
+    def test_the_broker_defaults_to_a_database_the_cache_does_not_use(self):
+        urls = redis_urls_of_settings_loaded_with(REDIS_LOCATION="redis://127.0.0.1:6379/1")
+
+        self.assertEqual(urls, {"cache": "redis://127.0.0.1:6379/1", "broker": "redis://127.0.0.1:6379/2"})
+
+    def test_an_explicit_broker_url_is_kept(self):
+        urls = redis_urls_of_settings_loaded_with(
+            REDIS_LOCATION="unix:///run/redis/redis.sock?db=1", CELERY_BROKER_URL="redis://broker.example:6379/1"
+        )
+
+        self.assertEqual(urls["broker"], "redis://broker.example:6379/1")
+
+    def test_a_cache_url_that_gives_no_default_broker_stops_the_start_and_names_the_setting(self):
+        with self.assertRaisesRegex(AssertionError, "CELERY_BROKER_URL"):
+            redis_urls_of_settings_loaded_with(REDIS_LOCATION="unix:///run/redis/redis.sock?db=1")

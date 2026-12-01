@@ -120,6 +120,9 @@ PROCESS_COUNT_SETTINGS = (
     "CINEMATA_CELERY_WHISPER_CONCURRENCY",
 )
 POSITIVE_INTEGER = re.compile(r"[1-9][0-9]*")
+NEW_SERVER_CACHE_URL = "redis://127.0.0.1:6379/1"
+# Clearing the cache flushes its database, so the queued tasks get another one
+NEW_SERVER_BROKER_URL = "redis://127.0.0.1:6379/2"
 
 
 def parse_env(path):
@@ -222,6 +225,7 @@ def main():
     if args.legacy_local_settings:
         for key, value in migrate_local_settings(args.legacy_local_settings).items():
             values.setdefault(key, value)
+    server_already_runs = bool(values)
     # The application takes the release from its checkout. A value kept in this file would name older code.
     values.pop("SENTRY_RELEASE", None)
 
@@ -246,7 +250,10 @@ def main():
     values.setdefault("DATABASE_PORT", "5432")
     values.setdefault("DATABASE_USER", "mediacms")
     values.setdefault("DATABASE_PASSWORD", "mediacms")
-    values.setdefault("REDIS_LOCATION", "redis://127.0.0.1:6379/1")
+    cache_url = values.setdefault("REDIS_LOCATION", NEW_SERVER_CACHE_URL)
+    # The workers of a running server read the queued tasks from the cache database, where older
+    # releases kept them. They stay there until an operator moves the broker (deploy/README.md).
+    values.setdefault("CELERY_BROKER_URL", cache_url if server_already_runs else NEW_SERVER_BROKER_URL)
     values.setdefault("TELEMETRY_WORKER_ID", str(uuid.uuid4()))
     values.setdefault("TELEMETRY_WORKER_HMAC_KEY", secrets.token_urlsafe(48))
     values.setdefault("EMAIL_RECIPIENT_HMAC_KEY", secrets.token_urlsafe(48))
