@@ -156,13 +156,17 @@ def original_media_file_path(instance, filename):
 
 
 STORED_ENCODING_TOKEN_LENGTH = 12
+ENCODING_FILENAME_MAX_LENGTH = 255
 
 
 def encoding_media_file_path(instance, filename):
     # Storage gives the path of a missing file to the next file of that name, and the row that
     # still names the path removes it later. A token per stored file keeps every path to one row.
     stored_file_token = uuid.uuid4().hex[:STORED_ENCODING_TOKEN_LENGTH]
-    file_name = f"{instance.media.uid.hex}.{stored_file_token}.{helpers.get_file_name(filename)}"
+    prefix = f"{instance.media.uid.hex}.{stored_file_token}."
+    stem, extension = os.path.splitext(helpers.get_file_name(filename))
+    stem_that_fits_the_filename_column = stem[: ENCODING_FILENAME_MAX_LENGTH - len(prefix) - len(extension)]
+    file_name = f"{prefix}{stem_that_fits_the_filename_column}{extension}"
     return settings.MEDIA_ENCODING_DIR + f"{instance.profile.id}/{instance.media.user.username}/{file_name}"
 
 
@@ -2115,7 +2119,10 @@ class Encoding(models.Model):
     status = models.CharField(max_length=20, choices=MEDIA_ENCODING_STATUS, default="pending")
     media_file = models.FileField("encoding file", upload_to=encoding_media_file_path, blank=True, max_length=500)
     filename = models.CharField(
-        max_length=255, blank=True, db_index=True, help_text="Extracted filename from media_file for faster lookups"
+        max_length=ENCODING_FILENAME_MAX_LENGTH,
+        blank=True,
+        db_index=True,
+        help_text="Extracted filename from media_file for faster lookups",
     )
     progress = models.PositiveSmallIntegerField(default=0)
     add_date = models.DateTimeField(auto_now_add=True)
@@ -3404,12 +3411,16 @@ def encoding_file_delete(sender, instance, **kwargs):
     when corresponding `Encoding` object is deleted.
 
     A delete that rolls back brings the row back, so the file goes only when the delete commits.
+    A removal that raises must not reach the code that committed, which would take the commit for a failure.
     """
     if instance.media_file:
-        transaction.on_commit(
-            partial(_remove_encoding_file_no_row_plays, instance.media_id, instance.media_file.path),
-            using=kwargs.get("using"),
-        )
+        media_id, stored_path = instance.media_id, instance.media_file.path
+
+        # Django names a robust callback by its __qualname__ when it logs the error, and a partial has none
+        def remove_file_once_the_delete_commits():
+            _remove_encoding_file_no_row_plays(media_id, stored_path)
+
+        transaction.on_commit(remove_file_once_the_delete_commits, using=kwargs.get("using"), robust=True)
         if not instance.chunk:
             instance.media.post_encode_actions(encoding=instance, action="delete")
     if instance.chunk and instance.chunk_file_path and not _suppress_chunk_cleanup_scheduling.get():

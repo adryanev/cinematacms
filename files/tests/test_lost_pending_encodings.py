@@ -12,14 +12,14 @@ from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.management import CommandError, call_command
 from django.db import DatabaseError
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from redis.exceptions import ConnectionError as BrokerConnectionError
 
 from cms import celery_app
 from cms.redis_telemetry import observability_redis
 from files import tasks
-from files.models import ENCODE_PRIORITY_FIRST, EncodeProfile, Encoding, Media
+from files.models import ENCODE_PRIORITY_FIRST, ENCODING_FILENAME_MAX_LENGTH, EncodeProfile, Encoding, Media
 from files.tests.helpers import create_test_media, create_test_user
 
 PRIORITY_STEPS = (9, 6, 3, 0)
@@ -1002,6 +1002,36 @@ class StoredRenditionFileTests(StoredRenditionMixin, TestCase):
             kept.delete()
 
         self.assertFalse(stored.is_file())
+
+    def test_the_stored_name_of_a_long_upload_fits_the_column_that_serves_it(self):
+        name_of_the_longest_upload = "a" * (ENCODING_FILENAME_MAX_LENGTH - len(".mp4")) + ".mp4"
+        Media.objects.filter(pk=self.media.pk).update(media_file=f"original/{name_of_the_longest_upload}")
+        encoding = self._encoding(task_id="original")
+
+        self._encode(encoding)
+
+        rendition = Encoding.objects.get(pk=encoding.pk)
+        stored_name = Path(rendition.media_file.name).name
+        self.assertEqual(rendition.status, "success")
+        self.assertEqual(rendition.filename, stored_name)
+        self.assertLessEqual(len(stored_name), ENCODING_FILENAME_MAX_LENGTH)
+        self.assertTrue(stored_name.endswith(".mp4"))
+
+
+class ReplacedFileRemovalTests(StoredRenditionMixin, TransactionTestCase):
+    """The removal of a replaced file runs when the replacement commits, and cannot undo that commit."""
+
+    def test_a_replaced_file_whose_removal_fails_leaves_the_new_rendition_stored(self):
+        replaced = self._encoding(task_id="first")
+        self._encode(replaced)
+        replacement = self._encoding(task_id="forced")
+
+        with patch("files.models._remove_encoding_file_no_row_plays", side_effect=DatabaseError("connection lost")):
+            self._encode(replacement)
+
+        (rendition,) = Encoding.objects.filter(profile=self.profile, status="success")
+        self.assertEqual(rendition.pk, replacement.pk)
+        self.assertEqual(Path(rendition.media_file.path).read_bytes(), b"encoded")
 
 
 class EncodeFailureHandlerTests(StoredRenditionMixin, TestCase):
