@@ -3380,9 +3380,11 @@ def encoding_file_delete(sender, instance, **kwargs):
     """
     Deletes file from filesystem
     when corresponding `Encoding` object is deleted.
+
+    A delete that rolls back brings the row back, so the file goes only when the delete commits.
     """
     if instance.media_file:
-        helpers.rm_file(instance.media_file.path)
+        transaction.on_commit(partial(helpers.rm_file, instance.media_file.path), using=kwargs.get("using"))
         if not instance.chunk:
             instance.media.post_encode_actions(encoding=instance, action="delete")
     if instance.chunk and instance.chunk_file_path and not _suppress_chunk_cleanup_scheduling.get():

@@ -225,7 +225,9 @@ class TestFFmpegSpanLifetime(unittest.TestCase):
         encoding = SimpleNamespace(
             id=3,
             profile=profile,
-            status="pending",
+            status="running",
+            task_id="",
+            retries=0,
             temp_file="",
             commands="",
             logs="",
@@ -305,6 +307,8 @@ class TestEncodingOutcomeObservation(unittest.TestCase):
             profile=profile,
             chunk=False,
             status="running",
+            task_id="",
+            retries=0,
             temp_file="",
             commands="",
             logs="",
@@ -365,6 +369,7 @@ class TestEncodingOutcomeObservation(unittest.TestCase):
                 stack.enter_context(patch("files.tasks.os.path.getsize", return_value=1))
                 stack.enter_context(patch("builtins.open", mock_open(read_data=b"encoded")))
                 stack.enter_context(patch("files.tasks.File"))
+                stack.enter_context(patch("files.tasks.transaction.atomic"))
             if extension == "gif":
                 stack.enter_context(
                     patch(

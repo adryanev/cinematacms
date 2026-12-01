@@ -1,11 +1,7 @@
 import base64
 import json
 import shutil
-import signal
-import subprocess
-import sys
 import tempfile
-import threading
 import uuid
 from datetime import timedelta
 from io import StringIO
@@ -13,8 +9,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from django.conf import settings
-from django.core.cache import cache
+from django.core.files.base import ContentFile
 from django.core.management import CommandError, call_command
+from django.db import DatabaseError
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from redis.exceptions import ConnectionError as BrokerConnectionError
@@ -95,8 +92,6 @@ class _BrokerTransaction:
 
 class EncodingRowsMixin:
     def setUp(self):
-        # Row ids restart with each test database, while redelivery counts stay in the cache
-        cache.clear()
         self.media = create_test_media(create_test_user(), video_height=1080, media_file="original/source.mp4")
         self.profile = EncodeProfile.objects.create(name="h264-720", extension="mp4", codec="h264", resolution=720)
         self.broker = BrokerStub()
@@ -167,40 +162,31 @@ class EncodeDeliveryTests(EncodingRowsMixin, TestCase):
         self.media._dispatch_encoding(encoding, self.profile, force=True)
         return encoding
 
-    def test_a_redelivered_message_takes_over_the_row_its_dead_worker_left_running(self, commands, kill_ffmpeg):
-        encoding = self._encoding(status="running", task_id="original", temp_file="/tmp/dead-worker.mp4")
-
-        self._redeliver(encoding.id, "original")
-
-        commands.assert_called_once()
-        kill_ffmpeg.assert_called_once_with("/tmp/dead-worker.mp4")
-        self.assertEqual(Encoding.objects.get(pk=encoding.pk).status, "fail")
-
-    def test_an_encode_that_keeps_killing_its_worker_is_left_to_the_dead_worker_check(self, commands, kill_ffmpeg):
-        encoding = self._encoding(status="running", task_id="original")
-        results = []
-        commands.side_effect = SystemExit("the worker process dies mid-encode")
-
-        for _ in range(tasks.MAX_REDELIVERED_TAKEOVERS + 1):
-            try:
-                results.append(self._redeliver(encoding.id, "original"))
-            except SystemExit:
-                results.append("died")
-
-        self.assertEqual(results, ["died"] * tasks.MAX_REDELIVERED_TAKEOVERS + [False])
-        self.assertEqual(Encoding.objects.get(pk=encoding.pk).status, "running")
-
     def test_a_second_copy_of_a_message_does_nothing_while_the_first_copy_encodes(self, commands, kill_ffmpeg):
         encoding = self._encoding(task_dispatched=False)
         self.media._dispatch_encoding(encoding, self.profile, force=True)
         ((_, task_id),) = self._sent()
         second_copy_results = []
-        commands.side_effect = lambda *args, **kwargs: second_copy_results.append(self._deliver(encoding.id, task_id))
+        commands.side_effect = lambda *args, **kwargs: second_copy_results.extend(
+            [self._deliver(encoding.id, task_id), self._redeliver(encoding.id, task_id)]
+        )
 
         self._deliver(encoding.id, task_id)
 
-        self.assertEqual(second_copy_results, [False])
+        self.assertEqual(second_copy_results, [False, False])
         commands.assert_called_once()
+
+    def test_a_redelivered_message_leaves_a_running_row_to_the_dead_worker_check(self, commands, kill_ffmpeg):
+        encoding = self._encoding(status="running", task_id="original", temp_file="/tmp/first-delivery.mp4")
+        row_before = Encoding.objects.filter(pk=encoding.pk).values().get()
+
+        with self.assertLogs("files.tasks", level="INFO") as logs:
+            self.assertFalse(self._redeliver(encoding.id, "original"))
+
+        self.assertEqual(Encoding.objects.filter(pk=encoding.pk).values().get(), row_before)
+        commands.assert_not_called()
+        kill_ffmpeg.assert_not_called()
+        self.assertIn(f"encoding={encoding.id} task=original retries=0 redelivered=True", "\n".join(logs.output))
 
     def test_a_second_copy_of_a_retry_does_nothing_while_the_retry_encodes(self, commands, kill_ffmpeg):
         encoding = self._encoding(status="running", task_id="original", retries=1)
@@ -223,16 +209,6 @@ class EncodeDeliveryTests(EncodingRowsMixin, TestCase):
 
         commands.assert_called_once()
         self.assertEqual(Encoding.objects.get(pk=encoding.pk).status, "fail")
-
-    def test_a_redelivery_leaves_a_row_silent_past_the_dead_worker_check_to_that_check(self, commands, kill_ffmpeg):
-        encoding = self._encoding(status="running", task_id="original")
-        silent_since = timezone.now() - timedelta(seconds=settings.RUNNING_STATE_STALE + 60)
-        Encoding.objects.filter(pk=encoding.pk).update(update_date=silent_since)
-
-        self.assertFalse(self._redeliver(encoding.id, "original"))
-
-        commands.assert_not_called()
-        self.assertEqual(Encoding.objects.get(pk=encoding.pk).update_date, silent_since)
 
     def test_a_redelivery_of_a_finished_row_does_nothing(self, commands, kill_ffmpeg):
         for status in ("success", "fail"):
@@ -378,9 +354,9 @@ class PreviewPriorityTests(EncodingRowsMixin, TestCase):
 class ResendLostEncodingsCommandTests(EncodingRowsMixin, TestCase):
     """After a purge with every worker stopped, the operator resends the dispatched encodes whose message is gone."""
 
-    def _run(self, *args):
+    def _run(self, *args, workers_confirmed_stopped=("--workers-stopped",)):
         out = StringIO()
-        call_command("resend_lost_encodings", *args, stdout=out)
+        call_command("resend_lost_encodings", *workers_confirmed_stopped, *args, stdout=out)
         return out.getvalue()
 
     def _rows(self):
@@ -494,6 +470,20 @@ class ResendLostEncodingsCommandTests(EncodingRowsMixin, TestCase):
         self.assertEqual(Encoding.objects.get(pk=second.pk).task_dispatched, False)
         self.assertIn("lost=2 resent=1 deferred=1 mode=resend", output)
 
+    def test_refuses_until_the_operator_confirms_that_every_worker_is_stopped(self, ping):
+        self._dispatched_encoding()
+        self.broker.purge()
+        self.encode_queue.reset_mock()
+        rows_before = self._rows()
+
+        for args in ((), ("--resend",)):
+            with self.subTest(args=args), self.assertRaisesMessage(CommandError, "--workers-stopped"):
+                self._run(*args, workers_confirmed_stopped=())
+
+        self.assertEqual(self._rows(), rows_before)
+        self.encode_queue.assert_not_called()
+        ping.assert_not_called()
+
     def test_refuses_while_a_worker_answers(self, ping):
         ping.return_value = [{"long@host": {"ok": "pong"}}]
         self._dispatched_encoding()
@@ -537,61 +527,7 @@ class ResendLostEncodingsCommandTests(EncodingRowsMixin, TestCase):
         self.encode_queue.assert_not_called()
 
 
-FFMPEG_STAND_IN = f"#!{sys.executable}\nimport time\n\ntime.sleep(2)\nraise SystemExit(1)\n"
 ONE_PIXEL_GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
-
-
-class OneFfmpegPerEncodingTests(EncodingRowsMixin, TestCase):
-    """A message the broker restores while its first delivery still encodes never adds a second FFmpeg."""
-
-    def setUp(self):
-        super().setUp()
-        bin_dir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, bin_dir)
-        ffmpeg = Path(bin_dir) / "ffmpeg"
-        ffmpeg.write_text(FFMPEG_STAND_IN)
-        ffmpeg.chmod(0o755)
-        settings_override = override_settings(FFMPEG_COMMAND=str(ffmpeg))
-        settings_override.enable()
-        self.addCleanup(settings_override.disable)
-        self.started = []
-        self.alive_when_each_started = []
-
-    def _run_ffmpeg(self, command):
-        """Run the FFmpeg stand-in as a real process, and have the broker restore the message during the first run."""
-        self.alive_when_each_started.append(sum(process.poll() is None for process in self.started))
-        process = subprocess.Popen(command)
-        self.addCleanup(process.kill)
-        self.started.append(process)
-        # A killed process stays signalable until its parent reaps it, as the worker's wait does
-        reaped = threading.Thread(target=process.wait, daemon=True)
-        reaped.start()
-        if len(self.started) == 1:
-            self.restored_result = self._redeliver(self.encoding.id, self.task_id)
-        reaped.join()
-        return {"returncode": process.returncode, "error": ""}
-
-    def _redeliver(self, encoding_id, task_id):
-        tasks.encode_media.push_request(id=task_id, retries=0, delivery_info={"redelivered": True})
-        try:
-            return tasks.encode_media.run(self.media.friendly_token, self.encoding.profile_id, encoding_id, "url")
-        finally:
-            tasks.encode_media.pop_request()
-
-    def test_a_restored_preview_message_stops_the_first_ffmpeg_before_it_starts_its_own(self):
-        preview = EncodeProfile.objects.create(name="preview", extension="gif", codec="", resolution=480)
-        self.encoding = self._encoding(profile=preview, task_dispatched=False)
-        self.media._dispatch_encoding(self.encoding, preview, force=True)
-        ((_, self.task_id),) = self._sent()
-
-        with patch("files.tasks.run_command", side_effect=self._run_ffmpeg):
-            tasks.encode_media.apply(
-                args=[self.media.friendly_token, preview.id, self.encoding.id, "url"], task_id=self.task_id
-            )
-
-        self.assertEqual(self.alive_when_each_started, [0, 0])
-        self.assertEqual(self.started[0].returncode, -signal.SIGTERM)
-        self.assertFalse(self.restored_result)
 
 
 @patch.object(celery_app.control, "ping", return_value=[])
@@ -617,7 +553,7 @@ class PlayableRenditionTests(EncodingRowsMixin, TestCase):
         self.broker.purge()
         self.encode_queue.reset_mock()
 
-        call_command("resend_lost_encodings", "--resend", stdout=StringIO())
+        call_command("resend_lost_encodings", "--workers-stopped", "--resend", stdout=StringIO())
         (resent,) = self.encode_queue.call_args_list
         self._deliver_sent(resent)
 
@@ -634,7 +570,7 @@ class PlayableRenditionTests(EncodingRowsMixin, TestCase):
         self.broker.purge()
         self.encode_queue.reset_mock()
 
-        call_command("resend_lost_encodings", "--resend", stdout=StringIO())
+        call_command("resend_lost_encodings", "--workers-stopped", "--resend", stdout=StringIO())
         (resent,) = self.encode_queue.call_args_list
         self._deliver_sent(resent)
         tasks.dispatch_deferred_encodings()
@@ -726,37 +662,6 @@ class PlayableRenditionTests(EncodingRowsMixin, TestCase):
 class EncodeClaimFailureTests(EncodingRowsMixin, TestCase):
     """A failure around the claim neither loses a waiting encode nor touches another encode."""
 
-    def _redeliver(self, encoding_id, task_id):
-        tasks.encode_media.push_request(id=task_id, retries=0, delivery_info={"redelivered": True})
-        try:
-            return tasks.encode_media.run(self.media.friendly_token, self.profile.id, encoding_id, "url")
-        finally:
-            tasks.encode_media.pop_request()
-
-    def test_a_restored_message_of_a_waiting_row_encodes_it_when_the_takeover_count_is_unreachable(
-        self, commands, kill_ffmpeg
-    ):
-        waiting = self._encoding(task_id="original")
-
-        with patch.object(tasks.encode_takeover_cache, "add", side_effect=BrokerConnectionError("cache unavailable")):
-            self._redeliver(waiting.id, "original")
-
-        commands.assert_called_once()
-
-    def test_a_restored_message_takes_over_a_row_claimed_before_task_ids_were_recorded(self, commands, kill_ffmpeg):
-        legacy = self._encoding()
-        with (
-            patch.object(Encoding, "save", side_effect=SystemExit("the worker process dies after the claim")),
-            self.assertRaises(SystemExit),
-        ):
-            tasks.encode_media.apply(
-                args=[self.media.friendly_token, self.profile.id, legacy.id, "url"], task_id="never-recorded"
-            )
-
-        self._redeliver(legacy.id, "never-recorded")
-
-        commands.assert_called_once()
-
     def test_an_encode_that_raises_before_it_starts_leaves_the_previous_encode_of_its_process_alone(
         self, commands, kill_ffmpeg
     ):
@@ -774,3 +679,236 @@ class EncodeClaimFailureTests(EncodingRowsMixin, TestCase):
         )
 
         self.assertEqual(Encoding.objects.get(pk=finished_earlier.pk).status, "success")
+
+
+def write_the_preview(command):
+    Path(command[-1]).write_bytes(ONE_PIXEL_GIF)
+    return {"returncode": 0, "out": "", "error": ""}
+
+
+class FfmpegStandIn:
+    """An FFmpeg that reports progress until it ends or is stopped."""
+
+    started = []
+    while_running = None
+
+    def __init__(self):
+        self.stopped = False
+        self.started.append(self)
+
+    def encode(self, command):
+        for second in range(60):
+            if self.stopped:
+                return
+            if second == 5 and FfmpegStandIn.while_running:
+                FfmpegStandIn.while_running()
+            yield f"frame={second} time=00:00:{second:02d}.00 bitrate=1"
+        yield "encoded"
+
+    def terminate_process(self):
+        self.stopped = True
+
+
+class StoredPreviewMixin(EncodingRowsMixin):
+    """Preview encodes whose output goes to a media root of their own."""
+
+    def setUp(self):
+        super().setUp()
+        self.preview = EncodeProfile.objects.create(name="preview", extension="gif", codec="", resolution=480)
+        media_root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, media_root)
+        settings_override = override_settings(MEDIA_ROOT=media_root)
+        settings_override.enable()
+        self.addCleanup(settings_override.disable)
+
+    def _deliver(self, encoding, redelivered=False):
+        tasks.encode_media.push_request(id=encoding.task_id, retries=0, delivery_info={"redelivered": redelivered})
+        try:
+            return tasks.encode_media.run(self.media.friendly_token, encoding.profile_id, encoding.id, "url")
+        finally:
+            tasks.encode_media.pop_request()
+
+    def _stored_files(self):
+        return sorted(
+            str(path.relative_to(settings.MEDIA_ROOT)) for path in Path(settings.MEDIA_ROOT).rglob("*") if path.is_file()
+        )
+
+
+@patch("files.tasks.create_hls.delay")
+class ReplacedRenditionTests(StoredPreviewMixin, TestCase):
+    """A forced encode swaps the rendition that plays for its own in one step, and leaves no file without a row."""
+
+    def setUp(self):
+        super().setUp()
+        self.playable = self._encoding(profile=self.preview, status="success")
+        self.playable.media_file.save("plays.gif", ContentFile(ONE_PIXEL_GIF))
+        self.replacement = self._encoding(profile=self.preview, task_id="forced")
+
+    def _renditions(self):
+        return list(
+            Encoding.objects.filter(profile=self.preview, status="success").values_list("id", "media_file")
+        )
+
+    def test_a_failure_while_the_rendition_is_replaced_keeps_it_and_stores_nothing_new(self, hls):
+        playable_before = [(self.playable.id, self.playable.media_file.name)]
+        retire = Media.post_encode_actions
+
+        def the_database_fails_while_the_old_rendition_is_retired(media, encoding=None, action=None):
+            if action == "delete":
+                raise DatabaseError("connection lost")
+            return retire(media, encoding=encoding, action=action)
+
+        with (
+            patch("files.tasks.run_command", side_effect=write_the_preview),
+            patch.object(Media, "post_encode_actions", the_database_fails_while_the_old_rendition_is_retired),
+            self.captureOnCommitCallbacks(execute=True),
+            self.assertRaises(DatabaseError),
+        ):
+            self._deliver(self.replacement)
+
+        self.assertEqual(self._renditions(), playable_before)
+        self.assertEqual(self._stored_files(), [self.playable.media_file.name])
+
+    def test_the_replaced_file_goes_once_the_new_rendition_is_published(self, hls):
+        with (
+            patch("files.tasks.run_command", side_effect=write_the_preview),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.assertTrue(self._deliver(self.replacement))
+
+        ((rendition_id, stored_file),) = self._renditions()
+        self.assertEqual(rendition_id, self.replacement.id)
+        self.assertEqual(self._stored_files(), [stored_file])
+
+    def test_a_failure_after_the_new_rendition_is_published_leaves_it_as_the_only_one(self, hls):
+        with (
+            patch("files.tasks.run_command", side_effect=write_the_preview),
+            patch.object(Encoding, "save", side_effect=DatabaseError("connection lost")),
+            self.captureOnCommitCallbacks(execute=True),
+            self.assertRaises(DatabaseError),
+        ):
+            self._deliver(self.replacement)
+
+        ((rendition_id, stored_file),) = self._renditions()
+        self.assertEqual(rendition_id, self.replacement.id)
+        self.assertEqual(self._stored_files(), [stored_file])
+
+
+@patch("files.tasks.create_hls.delay")
+class OwnedRowTests(StoredPreviewMixin, TestCase):
+    """A delivery starts one FFmpeg for a row it claimed, and writes to that row only while it still owns it."""
+
+    def setUp(self):
+        super().setUp()
+        FfmpegStandIn.started = []
+        FfmpegStandIn.while_running = None
+
+    def _row(self, encoding):
+        return Encoding.objects.filter(pk=encoding.pk).values("status", "task_id", "retries", "media_file").first()
+
+    def test_a_copy_delivered_before_the_first_ffmpeg_starts_runs_no_ffmpeg(self, hls):
+        encoding = self._encoding(profile=self.preview, task_id="original")
+        copies = []
+
+        def the_broker_delivers_two_more_copies_before_ffmpeg_starts(command):
+            if not copies:
+                copies.append(None)
+                row_before = Encoding.objects.filter(pk=encoding.pk).values().get()
+                copies[:] = [self._deliver(encoding, redelivered=True), self._deliver(encoding)]
+                self.assertEqual(Encoding.objects.filter(pk=encoding.pk).values().get(), row_before)
+            return write_the_preview(command)
+
+        with patch(
+            "files.tasks.run_command", side_effect=the_broker_delivers_two_more_copies_before_ffmpeg_starts
+        ) as ffmpeg:
+            self.assertTrue(self._deliver(encoding))
+
+        ffmpeg.assert_called_once()
+        self.assertEqual(copies, [False, False])
+        self.assertEqual(self._row(encoding)["status"], "success")
+
+    def test_a_delivery_whose_row_was_replaced_while_it_encoded_does_not_bring_the_row_back(self, hls):
+        encoding = self._encoding(profile=self.preview, task_id="original")
+        replacements = []
+
+        def the_dead_worker_check_replaces_the_row(command):
+            Encoding.objects.filter(pk=encoding.pk).delete()
+            replacements.append(self._encoding(profile=self.preview, status="success", media_file="encoded/plays"))
+            return write_the_preview(command)
+
+        with patch("files.tasks.run_command", side_effect=the_dead_worker_check_replaces_the_row):
+            self.assertFalse(self._deliver(encoding))
+
+        self.assertEqual(list(Encoding.objects.filter(profile=self.preview)), replacements)
+        self.assertEqual(self._stored_files(), [])
+
+    def test_a_delivery_whose_retry_took_the_row_does_not_write_to_it(self, hls):
+        encoding = self._encoding(profile=self.preview, task_id="original")
+
+        def the_retry_claims_the_row(command):
+            Encoding.objects.filter(pk=encoding.pk).update(retries=1)
+            return write_the_preview(command)
+
+        with patch("files.tasks.run_command", side_effect=the_retry_claims_the_row):
+            self.assertFalse(self._deliver(encoding))
+
+        self.assertEqual(
+            self._row(encoding), {"status": "running", "task_id": "original", "retries": 1, "media_file": ""}
+        )
+        self.assertEqual(self._stored_files(), [])
+
+    def test_a_delivery_that_fails_after_another_took_the_row_does_not_fail_the_row(self, hls):
+        encoding = self._encoding(profile=self.preview, task_id="original")
+
+        def the_retry_claims_the_row(command):
+            Encoding.objects.filter(pk=encoding.pk).update(retries=1)
+            return {"returncode": 1, "error": "ffmpeg failed"}
+
+        with patch("files.tasks.run_command", side_effect=the_retry_claims_the_row):
+            self.assertFalse(self._deliver(encoding))
+
+        self.assertEqual(self._row(encoding)["status"], "running")
+
+    @patch("files.tasks.FFmpegBackend", FfmpegStandIn)
+    @patch("files.tasks.produce_ffmpeg_commands", return_value=[["ffmpeg"]])
+    def test_an_encode_stops_its_ffmpeg_once_another_delivery_owns_the_row(self, commands, hls):
+        encoding = self._encoding(task_id="original")
+        FfmpegStandIn.while_running = lambda: Encoding.objects.filter(pk=encoding.pk).update(task_id="resent")
+
+        self.assertFalse(self._deliver(encoding))
+
+        (ffmpeg,) = FfmpegStandIn.started
+        self.assertTrue(ffmpeg.stopped)
+        row = Encoding.objects.get(pk=encoding.pk)
+        self.assertEqual((row.status, row.task_id, row.progress), ("running", "resent", 0))
+
+    @patch("files.tasks.kill_ffmpeg_process")
+    def test_a_task_failure_does_not_fail_a_row_another_delivery_owns(self, kill_ffmpeg, hls):
+        encoding = self._encoding(status="running", task_id="original")
+        Encoding.objects.filter(pk=encoding.pk).update(retries=1)
+        tasks.encode_media.encoding = encoding
+        self.addCleanup(vars(tasks.encode_media).pop, "encoding", None)
+
+        tasks.encode_media.on_failure(RuntimeError("worker lost"), "original", [], {}, None)
+
+        self.assertEqual(self._row(encoding)["status"], "running")
+
+    @patch("files.tasks.FFmpegBackend", FfmpegStandIn)
+    @patch("files.tasks.produce_ffmpeg_commands", return_value=[["ffmpeg"]])
+    def test_a_retry_is_sent_only_after_the_ffmpeg_of_its_attempt_stopped(self, commands, hls):
+        encoding = self._encoding(task_id="original")
+
+        def the_encode_raises_while_ffmpeg_runs():
+            raise RuntimeError("the database went away")
+
+        FfmpegStandIn.while_running = the_encode_raises_while_ffmpeg_runs
+        stopped_when_the_retry_was_sent = []
+
+        def retry_sent(*args, **kwargs):
+            stopped_when_the_retry_was_sent.append([ffmpeg.stopped for ffmpeg in FfmpegStandIn.started])
+            return RuntimeError("retry sent")
+
+        with patch.object(tasks.encode_media, "retry", side_effect=retry_sent), self.assertRaises(RuntimeError):
+            self._deliver(encoding)
+
+        self.assertEqual(stopped_when_the_retry_was_sent, [[True]])

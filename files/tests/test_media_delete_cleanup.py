@@ -59,6 +59,7 @@ class MediaDeleteCleanupTests(StoredFilesTestCase):
             patch("files.models._revoke_encoding_tasks"),
             patch("files.models._schedule_storage_usage_refresh_for_media"),
             patch.object(type(self.user), "update_user_media"),
+            self.captureOnCommitCallbacks(execute=True),
         ):
             media.delete()
 

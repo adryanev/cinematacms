@@ -24,12 +24,26 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument(
+            "--workers-stopped",
+            action="store_true",
+            help=(
+                "Confirm that you stopped every Celery worker on every host. The command pings the workers "
+                "too, but a busy or unreachable worker does not answer, so the ping cannot confirm it."
+            ),
+        )
+        parser.add_argument(
             "--resend",
             action="store_true",
             help="Resend the lost encodes. Without this flag the command is a dry run.",
         )
 
     def handle(self, *args, **options):
+        if not options["workers_stopped"]:
+            raise CommandError(
+                "Stop every Celery worker on every host, then pass --workers-stopped to confirm it. "
+                "A running worker makes this command list encodes that are not lost."
+            )
+        # A worker that is busy or cut off from the broker does not answer, so silence proves nothing
         answering = celery_app.control.ping(timeout=WORKER_PING_TIMEOUT_SECONDS)
         if answering:
             names = sorted(name for reply in answering for name in reply)
