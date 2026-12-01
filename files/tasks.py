@@ -89,6 +89,8 @@ STALE_ENCODING_LOCK_SECONDS = 300
 MAX_REDELIVERED_TAKEOVERS = 2
 # The broker redelivers a message at the latest after its one-day visibility timeout.
 REDELIVERED_TAKEOVER_COUNT_SECONDS = 60 * 60 * 24
+# A re-encode keeps the rendition that plays until its own output is verified.
+PLAYABLE_RENDITION = Q(status="success", chunk=False)
 
 # How long mp4hls may remux before the worker discards the partial output.
 MP4HLS_SUBPROCESS_TIMEOUT = 600
@@ -304,19 +306,18 @@ def _claim_encoding(encoding_id, task_id, retries, redelivered):
     RUNNING_STATE_STALE, or redelivered more than MAX_REDELIVERED_TAKEOVERS times, is left to
     check_running_states. A dispatched pending row with no task id was sent before dispatch recorded ids.
     """
-    claimable = Q(status="pending", task_dispatched=True, task_id="")
+    first_delivery_or_retry = Q(status="pending", task_dispatched=True, task_id="")
     if task_id:
-        claimable |= Q(status="pending", task_id=task_id)
-        claimable |= Q(status="running", task_id=task_id, retries__lt=retries)
-        if redelivered and _count_redelivery(encoding_id, task_id, retries) <= MAX_REDELIVERED_TAKEOVERS:
-            stale_cutoff = timezone.now() - timedelta(seconds=settings.RUNNING_STATE_STALE)
-            claimable |= Q(status="running", task_id=task_id, retries=retries, update_date__gte=stale_cutoff)
-    # A queue wait can outlast RUNNING_STATE_STALE, so the claim restarts the heartbeat that
-    # check_running_states reads. A rate-limited dispatch can mark a row deferred after the
-    # drain sent it, so the claim also makes the running row count toward the rate limits.
-    claimed = Encoding.objects.filter(claimable, id=encoding_id).update(
-        status="running", task_dispatched=True, retries=retries, update_date=timezone.now()
-    )
+        first_delivery_or_retry |= Q(status="pending", task_id=task_id)
+        first_delivery_or_retry |= Q(status="running", task_id=task_id, retries__lt=retries)
+    claimed = _mark_running(encoding_id, first_delivery_or_retry, task_id, retries)
+    # The count reads the cache, so only a delivery that needs the takeover depends on it
+    if not claimed and task_id and redelivered:
+        if _count_redelivery(encoding_id, task_id, retries) > MAX_REDELIVERED_TAKEOVERS:
+            return None
+        stale_cutoff = timezone.now() - timedelta(seconds=settings.RUNNING_STATE_STALE)
+        left_by_a_dead_worker = Q(status="running", task_id=task_id, retries=retries, update_date__gte=stale_cutoff)
+        claimed = _mark_running(encoding_id, left_by_a_dead_worker, task_id, retries)
     if not claimed:
         return None
     try:
@@ -326,6 +327,34 @@ def _claim_encoding(encoding_id, task_id, retries, redelivered):
     # The temp file is still the previous delivery's, whose FFmpeg outlives a worker process that died
     kill_ffmpeg_process(encoding.temp_file)
     return encoding
+
+
+def _mark_running(encoding_id, claimable, task_id, retries):
+    """Mark the row running if it matches claimable, and return whether it did.
+
+    A queue wait can outlast RUNNING_STATE_STALE, so the claim restarts the heartbeat that
+    check_running_states reads. A rate-limited dispatch can mark a row deferred after the
+    drain sent it, so the claim also makes the running row count toward the rate limits.
+    The task id goes in with the claim, so a redelivery can take over a row sent before dispatch recorded ids.
+    """
+    owner = {"task_id": task_id} if task_id else {}
+    return Encoding.objects.filter(claimable, id=encoding_id).update(
+        status="running", task_dispatched=True, retries=retries, update_date=timezone.now(), **owner
+    )
+
+
+def _store_output_then_retire_replaced_renditions(encoding, output, name):
+    """Store the verified output, then delete the renditions of the profile that it replaces.
+
+    The file is written first, so a write that fails leaves the rendition that plays. The replaced
+    rows go before the row is saved as success, so create_hls and the preview path see only the new one.
+    """
+    encoding.media_file.save(content=output, name=name, save=False)
+    if not encoding.chunk:
+        Encoding.objects.filter(PLAYABLE_RENDITION, media_id=encoding.media_id, profile_id=encoding.profile_id).exclude(
+            id=encoding.id
+        ).delete()
+    encoding.save()
 
 
 def _count_redelivery(encoding_id, task_id, retries):
@@ -371,6 +400,8 @@ def encode_media(
     chunk_file_path="",
 ):
     logger.info(f"Encode Media started, friendly token {friendly_token}, profile id {profile_id}, force {force}")
+    # Celery reuses the task object, and on_failure fails the row it still holds from an earlier encode
+    vars(self).pop("encoding", None)
 
     # Track queue wait time for monitoring
     enqueued_at = (self.request.headers or {}).get("enqueued_at")
@@ -414,6 +445,12 @@ def encode_media(
         logger.error(f"Encoding {encoding_id} failed: {reason}")
         record_encoding_outcome(False)
 
+    # Only the delivery that owns the row may change it or its siblings
+    encoding = _claim_encoding(encoding_id, task_id, self.request.retries, redelivered)
+    if encoding is None:
+        logger.info("Encoding %s is gone or belongs to another dispatch; skipping task", encoding_id)
+        return False
+
     # break logic with chunk True/False
     if chunk:
         # TODO: in case a video is chunkized and this enters here many times
@@ -426,27 +463,20 @@ def encode_media(
             Encoding.objects.filter(id=encoding_id).delete()
             record_encoding_failure("duplicate chunk encoding")
             return False
-        else:
-            encoding = _claim_encoding(encoding_id, task_id, self.request.retries, redelivered)
-            if encoding is None:
-                logger.info("Chunk encoding %s is gone or belongs to another dispatch; skipping task", encoding_id)
-                return False
-            Encoding.objects.filter(
-                media=media,
-                profile=profile,
-                chunk=True,
-                chunk_file_path=chunk_file_path,
-            ).exclude(id=encoding_id).delete()
+        Encoding.objects.filter(
+            media=media,
+            profile=profile,
+            chunk=True,
+            chunk_file_path=chunk_file_path,
+        ).exclude(id=encoding_id).delete()
     else:
         if Encoding.objects.filter(media=media, profile=profile).count() > 1 and force is False:
             Encoding.objects.filter(id=encoding_id).delete()
             record_encoding_failure("duplicate encoding")
             return False
-        encoding = _claim_encoding(encoding_id, task_id, self.request.retries, redelivered)
-        if encoding is None:
-            logger.info("Encoding %s is gone or belongs to another dispatch; skipping task", encoding_id)
-            return False
-        Encoding.objects.filter(media=media, profile=profile).exclude(id=encoding_id).delete()
+        Encoding.objects.filter(media=media, profile=profile).exclude(id=encoding_id).exclude(
+            PLAYABLE_RENDITION
+        ).delete()
 
     if task_id:
         encoding.task_id = task_id
@@ -456,6 +486,9 @@ def encode_media(
 
     if profile.extension == "gif":
         tf = create_temp_file(suffix=".gif")
+        # A delivery that takes this row over finds the running FFmpeg by this path
+        encoding.temp_file = tf
+        encoding.save(update_fields=["temp_file"])
         preview_start = PREVIEW_SEEK_SECONDS if media.duration > PREVIEW_SEEK_SECONDS else 0
         command = [
             settings.FFMPEG_COMMAND,
@@ -482,9 +515,8 @@ def encode_media(
             raise self.retry(countdown=5, max_retries=1)
         if ret["returncode"] == 0 and os.path.exists(tf) and get_file_type(tf) == "image":
             with open(tf, "rb") as f:
-                myfile = File(f)
                 encoding.status = "success"
-                encoding.media_file.save(content=myfile, name=tf)
+                _store_output_then_retire_replaced_renditions(encoding, File(f), tf)
                 rm_file(tf)
                 record_encoding_outcome(True)
                 return True
@@ -659,9 +691,8 @@ def encode_media(
                 success = True
 
                 with open(tf, "rb") as f:
-                    myfile = File(f)
                     output_name = f"{get_file_name(original_media_path)}.{profile.extension}"
-                    encoding.media_file.save(content=myfile, name=output_name)
+                    _store_output_then_retire_replaced_renditions(encoding, File(f), output_name)
                 encoding.total_run_time = (encoding.update_date - encoding.add_date).seconds
 
         try:

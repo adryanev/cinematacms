@@ -293,19 +293,27 @@ writes at a memory limit instead of evicting keys (`maxmemory-policy
 noeviction`). A server installed before this change runs the stock Ubuntu Redis,
 which loses up to its last snapshot interval of queued tasks on a restart.
 
-Run these steps once on each existing server. Turn on the append-only file
-while Redis runs, before you change the configuration file. When Redis starts
-with `appendonly yes` and no append-only file, it starts empty and the queued
-tasks are gone.
+Run these steps on each existing server. They are safe to run again: each
+command sets a value, and the include line is added only once. Turn on the
+append-only file while Redis runs, before you change the configuration file and
+before any restart. When Redis starts with `appendonly yes` and no append-only
+file, it ignores its snapshot, starts empty, and the queued tasks are gone.
 
 ```bash
 redis-cli CONFIG GET maxmemory
 redis-cli CONFIG SET appendonly yes
-redis-cli INFO persistence | grep -E '^(aof_rewrite_in_progress|aof_last_bgrewrite_status):'
+redis-cli INFO persistence |
+  grep -E '^(aof_enabled|aof_rewrite_in_progress|aof_rewrite_scheduled|aof_last_bgrewrite_status):'
 ```
 
-Repeat the last command until it shows `aof_rewrite_in_progress:0` and
-`aof_last_bgrewrite_status:ok`. A `maxmemory` of `0` means no limit. With a
+`CONFIG SET` must answer `OK`. Repeat the last command until it shows all four
+of `aof_enabled:1`, `aof_rewrite_in_progress:0`, `aof_rewrite_scheduled:0` and
+`aof_last_bgrewrite_status:ok`. Do not continue before that. While a snapshot
+save runs, Redis only schedules the rewrite, and `aof_rewrite_in_progress`
+shows `0` before the file holds the queue. If the status is `err`, read the
+Redis log, fix the cause, and run `CONFIG SET appendonly yes` again.
+
+A `maxmemory` of `0` means no limit. With a
 limit set, `noeviction` makes cache and queue writes fail once Redis reaches the
 limit, so raise the limit if the server runs near it. Then set the remaining
 options and keep all three in the configuration file:
@@ -332,7 +340,8 @@ does not listen on its default local port.
 A purge of the Celery queues removes the messages of encodes that were waiting.
 Their rows stay pending and dispatched, so nothing sends them again. Follow
 [Resend lost encodes after a broker purge](../docs/admin-guides/lost-encode-resend.md)
-after every deliberate purge.
+after every deliberate purge, and after a power loss or a killed Redis, which
+can drop the messages of its last second.
 
 ## Upgrade a server from Ubuntu 22.04 to 24.04
 

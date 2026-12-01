@@ -2,8 +2,10 @@
 
 A worker acknowledges an encode only after it finishes, and Redis keeps the
 queues on disk, so a worker crash or a Redis restart leaves the encode's message
-in place. A deliberate purge of the Celery queues removes it. Each encode whose message the purge removed
-keeps its row `pending` and dispatched. The drain task skips that row, and the
+in place. A deliberate purge of the Celery queues removes it. Redis writes the
+queue to disk once a second, so a power loss or a killed Redis can also drop the
+messages of its last second. Follow this procedure after a purge and after
+Redis stops uncleanly. Each encode whose message is gone keeps its row `pending` and dispatched. The drain task skips that row, and the
 row still counts toward `MAX_ENCODING_QUEUE_DEPTH` and
 `MAX_USER_CONCURRENT_ENCODES`.
 

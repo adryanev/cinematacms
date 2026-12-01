@@ -300,7 +300,10 @@ class TestEncodingOutcomeObservation(unittest.TestCase):
         # Encoding.objects.get reads the row after encode_media claimed it
         encoding = SimpleNamespace(
             id=3,
+            media_id=media.pk,
+            profile_id=profile.id,
             profile=profile,
+            chunk=False,
             status="running",
             temp_file="",
             commands="",
