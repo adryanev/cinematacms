@@ -326,8 +326,21 @@ redis-cli CONFIG SET appendfsync everysec
 redis-cli CONFIG SET maxmemory-policy noeviction
 printf '%s\n' "appendonly yes" "appendfsync everysec" "maxmemory-policy noeviction" |
   sudo tee /etc/redis/cinematacms-durability.conf
-grep -qxF 'include /etc/redis/cinematacms-durability.conf' /etc/redis/redis.conf ||
-  echo 'include /etc/redis/cinematacms-durability.conf' | sudo tee -a /etc/redis/redis.conf
+sudo grep -qxF 'include /etc/redis/cinematacms-durability.conf' /etc/redis/redis.conf
+echo "include line: $?"
+```
+
+The last command prints the result of the search. `0` means the include line
+is already there. `1` means it is missing, so add it:
+
+```bash
+echo 'include /etc/redis/cinematacms-durability.conf' | sudo tee -a /etc/redis/redis.conf
+```
+
+Any other number means `grep` could not read the file. Stop and fix that first,
+because a line added now could be a second copy. Then restart Redis:
+
+```bash
 sudo systemctl restart redis-server
 redis-cli CONFIG GET appendonly
 redis-cli CONFIG GET maxmemory-policy
@@ -341,8 +354,9 @@ does not listen on its default local port.
 ### Move the Celery queues to their own Redis database
 
 A cache clear flushes the whole Redis database of the cache, so queues kept in
-that database go with it. A new server keeps the cache in database 1 and the
-queues in database 2. A server that already runs keeps its queues where its
+that database go with it. A new server keeps the queues in the database after
+the cache's: by default the cache in database 1 and the queues in database 2. A
+server that already runs keeps its queues where its
 workers read them: `deploy/apply-release-config.sh` writes the current location
 to `/etc/cinematacms/app.env` as `CELERY_BROKER_URL` and never moves it.
 
@@ -390,7 +404,9 @@ add connection options to match the server.
    environment file to the new location, or remove the line so that it follows
    `app.env`. Then run `deploy/observability/install.sh` again with that file.
    Until then the queue depth panels read the old database and show empty
-   queues.
+   queues. The installer does not guess the location: with no `REDIS_URL` and
+   no `CELERY_BROKER_URL` in `app.env`, it stops with an error that names both
+   settings.
 
 To roll back, repeat the steps with the two database numbers exchanged.
 

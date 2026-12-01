@@ -12,11 +12,24 @@ in place. Three events still remove a message:
   the moment it takes a message from the queue. Both gaps are a few
   milliseconds wide, and this procedure is their recovery.
 
-Each encode whose message is gone keeps its row `pending` and dispatched. The
-drain task skips that row, and the row still counts toward
-`MAX_ENCODING_QUEUE_DEPTH` and `MAX_USER_CONCURRENT_ENCODES`. Follow this
-procedure after a purge, after Redis stops uncleanly, and when an encode stays
-pending while the workers are idle.
+What a lost message leaves behind depends on whether a worker had started the
+encode:
+
+- An encode that no worker started keeps its row `pending` and dispatched. The
+  drain task skips that row, and the row still counts toward
+  `MAX_ENCODING_QUEUE_DEPTH` and `MAX_USER_CONCURRENT_ENCODES`. This procedure
+  recovers these rows.
+- An encode that a worker started has a `running` row. When that worker dies,
+  the row stays `running`, and this procedure does not list it. The
+  `check_running_states` task encodes it again once the row has been silent for
+  `RUNNING_STATE_STALE` (two hours by default).
+
+An empty report from the command therefore shows that no waiting encode was
+lost. It does not show that every encode recovered: check for `running` rows
+that stopped making progress, and give `check_running_states` its two hours.
+
+Follow this procedure after a purge, after Redis stops uncleanly, and when an
+encode stays pending while the workers are idle.
 
 `resend_lost_encodings` finds those rows and sends them again. Run it only while
 every Celery worker is stopped, on every host. It reads the queue and the
