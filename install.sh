@@ -505,7 +505,7 @@ export CINEMATACMS_APP_PORTAL_NAME="$PORTAL_NAME"
 export CINEMATACMS_APP_FRONTEND_HOST="$FRONTEND_DOMAIN"
 # Management commands below run with the same settings and keys as the services.
 # apply-release-config.sh later sets OTEL_ENABLED from the observability mode.
-python3 deploy/render-app-env.py --output /etc/cinematacms/app.env --domain "$FRONTEND_DOMAIN" --otel-enabled false
+python3 deploy/render-app-env.py --output /etc/cinematacms/app.env --domain "$FRONTEND_DOMAIN" --otel-enabled false --mode install
 set -a
 # shellcheck source=/dev/null
 . /etc/cinematacms/app.env

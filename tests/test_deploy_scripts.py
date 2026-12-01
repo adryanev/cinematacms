@@ -1789,9 +1789,16 @@ class ApplyReleaseConfigTests(unittest.TestCase):
         """Ask gunicorn for the worker count that deploy/gunicorn.conf.py gives it."""
         return gunicorn_settings(environment)["workers"]
 
-    def render_app_env(self, existing):
+    def render_app_env(self, existing, mode="upgrade", redis_location=None):
         output = Path(self.temp_dir.name) / "app.env"
         output.write_text(existing)
+        # The renderer takes both Redis settings from its environment, so the shell of the test run must not set them
+        environment = {
+            name: value for name, value in os.environ.items() if name not in {"REDIS_LOCATION", "CELERY_BROKER_URL"}
+        }
+        if redis_location:
+            environment["REDIS_LOCATION"] = redis_location
+        mode_arguments = ["--mode", mode] if mode else []
         result = subprocess.run(
             [
                 sys.executable,
@@ -1802,12 +1809,19 @@ class ApplyReleaseConfigTests(unittest.TestCase):
                 "video.example.org",
                 "--otel-enabled",
                 "false",
+                *mode_arguments,
             ],
+            env=environment,
             capture_output=True,
             text=True,
             check=False,
         )
         return result, output.read_text()
+
+    def rendered_setting(self, app_env, name):
+        (line,) = [line for line in app_env.splitlines() if line.startswith(f"{name}=")]
+        (value,) = shlex.split(line.split("=", 1)[1])
+        return value
 
     def test_app_env_drops_a_hand_set_sentry_release(self):
         result, app_env = self.render_app_env(
@@ -1819,14 +1833,73 @@ class ApplyReleaseConfigTests(unittest.TestCase):
         self.assertNotIn("SENTRY_RELEASE", app_env)
 
     def test_a_new_server_keeps_its_queued_tasks_out_of_the_cache_database(self):
-        result, app_env = self.render_app_env("")
+        result, app_env = self.render_app_env("", mode="install")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("REDIS_LOCATION=redis://127.0.0.1:6379/1\n", app_env)
         self.assertIn("CELERY_BROKER_URL=redis://127.0.0.1:6379/2\n", app_env)
 
+    def test_a_new_server_with_a_cache_database_of_its_own_choice_gets_another_one_for_its_queued_tasks(self):
+        broker_by_cache = {
+            "redis://127.0.0.1:6379/2": "redis://127.0.0.1:6379/3",
+            "redis://127.0.0.1:6379/15": "redis://127.0.0.1:6379/0",
+            "redis://127.0.0.1:6379": "redis://127.0.0.1:6379/1",
+            "rediss://:secret@cache.example:6380/3?timeout=5": "rediss://:secret@cache.example:6380/4?timeout=5",
+        }
+        for cache_url, broker_url in broker_by_cache.items():
+            cache_sources = {
+                "the installer's environment": ("", cache_url),
+                "an environment file written before the install": (f"REDIS_LOCATION={shlex.quote(cache_url)}\n", None),
+            }
+            for source, (existing, redis_location) in cache_sources.items():
+                with self.subTest(cache_url=cache_url, source=source):
+                    result, app_env = self.render_app_env(existing, mode="install", redis_location=redis_location)
+
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.rendered_setting(app_env, "REDIS_LOCATION"), cache_url)
+                    self.assertEqual(self.rendered_setting(app_env, "CELERY_BROKER_URL"), broker_url)
+
+    def test_a_new_server_whose_cache_database_cannot_be_read_must_name_its_broker(self):
+        result, app_env = self.render_app_env("", mode="install", redis_location="unix:///run/redis/redis.sock?db=1")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Set CELERY_BROKER_URL", result.stderr)
+        self.assertEqual(app_env, "")
+
+    def test_the_release_that_follows_an_install_keeps_the_broker_of_the_install(self):
+        _, installed = self.render_app_env("", mode="install", redis_location="redis://127.0.0.1:6379/2")
+
+        result, app_env = self.render_app_env(installed, mode="upgrade")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.rendered_setting(app_env, "CELERY_BROKER_URL"), "redis://127.0.0.1:6379/3")
+
+    def test_the_renderer_does_not_guess_whether_the_server_is_new(self):
+        result, app_env = self.render_app_env("", mode=None)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--mode", result.stderr)
+        self.assertEqual(app_env, "")
+
+    def test_the_installer_renders_a_new_server_and_a_release_renders_a_running_one(self):
+        self.assertIn(
+            "deploy/render-app-env.py --output /etc/cinematacms/app.env "
+            '--domain "$FRONTEND_DOMAIN" --otel-enabled false --mode install\n',
+            INSTALLER.read_text(),
+        )
+
+        # No environment file exists yet: an install that older releases configured only by their defaults.
+        result = self.run_updater(
+            "--domain", "video.example.org", "--proxy", "cloudflare", "--observability", "local", "--no-restart"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        app_env = (self.deploy_root / "etc/cinematacms/app.env").read_text()
+        self.assertEqual(self.rendered_setting(app_env, "CELERY_BROKER_URL"), "redis://127.0.0.1:6379/1")
+
     def test_a_running_server_keeps_its_queued_tasks_in_the_database_its_workers_read(self):
         broker_by_existing_app_env = {
+            "": "redis://127.0.0.1:6379/1",
             "SECRET_KEY=kept\n": "redis://127.0.0.1:6379/1",
             "REDIS_LOCATION=redis://cache.example:6379/4\n": "redis://cache.example:6379/4",
             "REDIS_LOCATION=redis://127.0.0.1:6379/1\nCELERY_BROKER_URL=redis://127.0.0.1:6379/2\n": (
@@ -2501,6 +2574,8 @@ class ApplyReleaseConfigTests(unittest.TestCase):
                 "video.example.org",
                 "--otel-enabled",
                 "false",
+                "--mode",
+                "upgrade",
                 "--legacy-local-settings",
                 str(legacy),
             ],
@@ -2548,6 +2623,8 @@ class ApplyReleaseConfigTests(unittest.TestCase):
                 "video.example.org",
                 "--otel-enabled",
                 "false",
+                "--mode",
+                "upgrade",
             ],
             capture_output=True,
             text=True,
@@ -2592,6 +2669,8 @@ class ApplyReleaseConfigTests(unittest.TestCase):
                 "video.example.org",
                 "--otel-enabled",
                 "false",
+                "--mode",
+                "upgrade",
                 "--legacy-local-settings",
                 str(legacy),
             ],
@@ -2620,6 +2699,8 @@ class ApplyReleaseConfigTests(unittest.TestCase):
                 "video.example.org",
                 "--otel-enabled",
                 "false",
+                "--mode",
+                "upgrade",
                 "--legacy-local-settings",
                 str(legacy),
             ],

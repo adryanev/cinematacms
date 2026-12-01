@@ -226,6 +226,7 @@ render_args=(
     --output "$APP_ENV"
     --domain "$DOMAIN"
     --otel-enabled "$otel_enabled"
+    --mode upgrade
     --legacy-observability "$CONFIG_DIR/observability.env"
 )
 if [ -n "$legacy_local_settings" ]; then

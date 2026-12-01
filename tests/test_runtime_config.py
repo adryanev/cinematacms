@@ -124,6 +124,29 @@ class RuntimeConfigTests(unittest.TestCase):
             self.assertTrue(env_bool("EMAIL_USE_TLS", True))
             self.assertFalse(env_bool("EMAIL_USE_TLS", False))
 
+    def test_the_installer_and_the_application_give_a_cache_the_same_default_broker(self):
+        from cms.runtime_config import broker_url_beside_cache as application_rule
+
+        installer_rule = runpy.run_path(ROOT / "deploy/render-app-env.py")["broker_url_beside_cache"]
+
+        def outcome(rule, cache_url):
+            try:
+                return rule(cache_url)
+            except ValueError as error:
+                return f"ValueError: {error}"
+
+        cache_urls = [f"redis://127.0.0.1:6379/{database}" for database in range(18)] + [
+            "redis://127.0.0.1:6379",
+            "redis://127.0.0.1:6379/",
+            "rediss://:secret@cache.example:6380/3?timeout=5",
+            "unix:///run/redis/redis.sock?db=1",
+            "redis://127.0.0.1:6379/cache",
+            "redis://127.0.0.1:6379/1?db=3",
+        ]
+        for cache_url in cache_urls:
+            with self.subTest(cache_url=cache_url):
+                self.assertEqual(outcome(installer_rule, cache_url), outcome(application_rule, cache_url))
+
     def test_optional_boolean_distinguishes_unset_from_false(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(env_optional_bool("OPTIONAL_VALUE"))

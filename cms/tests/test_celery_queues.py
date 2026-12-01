@@ -105,6 +105,28 @@ class BrokerDatabaseTests(SimpleTestCase):
 
         self.assertEqual(urls, {"cache": "redis://127.0.0.1:6379/1", "broker": "redis://127.0.0.1:6379/2"})
 
+    def test_the_default_broker_never_shares_the_database_of_the_cache(self):
+        # Redis serves 16 databases unless its configuration raises the count
+        for cache_database in range(40):
+            with self.subTest(cache_database=cache_database):
+                broker_url = broker_url_beside_cache(f"redis://127.0.0.1:6379/{cache_database}")
+
+                broker_database = int(broker_url.rsplit("/", 1)[1])
+                self.assertNotEqual(broker_database, cache_database)
+                self.assertIn(broker_database, range(16))
+
+    def test_the_settings_give_the_last_and_the_unnamed_cache_database_another_broker_database(self):
+        broker_by_cache = {
+            "redis://127.0.0.1:6379/15": "redis://127.0.0.1:6379/0",
+            "redis://127.0.0.1:6379": "redis://127.0.0.1:6379/1",
+            "redis://127.0.0.1:6379/16": "redis://127.0.0.1:6379/1",
+        }
+        for cache_url, broker_url in broker_by_cache.items():
+            with self.subTest(cache_url=cache_url):
+                urls = redis_urls_of_settings_loaded_with(REDIS_LOCATION=cache_url)
+
+                self.assertEqual(urls, {"cache": cache_url, "broker": broker_url})
+
     def test_an_explicit_broker_url_is_kept(self):
         urls = redis_urls_of_settings_loaded_with(
             REDIS_LOCATION="unix:///run/redis/redis.sock?db=1", CELERY_BROKER_URL="redis://broker.example:6379/1"

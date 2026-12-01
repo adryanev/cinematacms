@@ -10,6 +10,7 @@ import secrets
 import shlex
 import uuid
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 DIRECT_SETTINGS = (
     "SECRET_KEY",
@@ -121,8 +122,41 @@ PROCESS_COUNT_SETTINGS = (
 )
 POSITIVE_INTEGER = re.compile(r"[1-9][0-9]*")
 NEW_SERVER_CACHE_URL = "redis://127.0.0.1:6379/1"
-# Clearing the cache flushes its database, so the queued tasks get another one
-NEW_SERVER_BROKER_URL = "redis://127.0.0.1:6379/2"
+REDIS_DEFAULT_DATABASE_COUNT = 16
+INSTALL = "install"
+UPGRADE = "upgrade"
+
+
+def broker_url_beside_cache(cache_url):
+    """Return the cache's Redis with the next database number, for the Celery broker.
+
+    Clearing the cache flushes its whole database, so the queued tasks live in another one.
+    This repeats the rule of cms/runtime_config.py, because this script runs on the system Python
+    without the application's packages. tests/test_runtime_config.py checks that the two agree.
+    """
+    parts = urlsplit(cache_url)
+    names_database_elsewhere = parts.scheme not in {"redis", "rediss"} or "db" in parse_qs(parts.query)
+    if names_database_elsewhere:
+        raise ValueError(f"cannot read the Redis database number of a {parts.scheme} cache URL")
+    cache_database = int(parts.path.strip("/") or 0)
+    broker_database = (cache_database + 1) % REDIS_DEFAULT_DATABASE_COUNT
+    return urlunsplit(parts._replace(path=f"/{broker_database}"))
+
+
+def broker_setting(mode, cache_setting):
+    """Return the broker of a server whose environment names none, as the shell text of its setting.
+
+    The workers of a running server read the queued tasks from the cache database, where older
+    releases kept them, until an operator moves the broker (deploy/README.md). A new server has no
+    queued tasks, so it starts with a database that a cache clear does not flush.
+    """
+    if mode == UPGRADE:
+        return cache_setting
+    (cache_url,) = shlex.split(cache_setting)
+    try:
+        return serialize(broker_url_beside_cache(cache_url))
+    except ValueError as error:
+        raise RuntimeError(f"Set CELERY_BROKER_URL: {error}") from error
 
 
 def parse_env(path):
@@ -214,6 +248,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--domain", required=True)
     parser.add_argument("--otel-enabled", choices=("true", "false"), required=True)
+    parser.add_argument(
+        "--mode",
+        choices=(INSTALL, UPGRADE),
+        required=True,
+        help="install for a new server, upgrade for a server whose workers already read a broker",
+    )
     parser.add_argument("--legacy-observability", type=Path)
     parser.add_argument("--legacy-local-settings", type=Path)
     args = parser.parse_args()
@@ -225,7 +265,6 @@ def main():
     if args.legacy_local_settings:
         for key, value in migrate_local_settings(args.legacy_local_settings).items():
             values.setdefault(key, value)
-    server_already_runs = bool(values)
     # The application takes the release from its checkout. A value kept in this file would name older code.
     values.pop("SENTRY_RELEASE", None)
 
@@ -250,10 +289,9 @@ def main():
     values.setdefault("DATABASE_PORT", "5432")
     values.setdefault("DATABASE_USER", "mediacms")
     values.setdefault("DATABASE_PASSWORD", "mediacms")
-    cache_url = values.setdefault("REDIS_LOCATION", NEW_SERVER_CACHE_URL)
-    # The workers of a running server read the queued tasks from the cache database, where older
-    # releases kept them. They stay there until an operator moves the broker (deploy/README.md).
-    values.setdefault("CELERY_BROKER_URL", cache_url if server_already_runs else NEW_SERVER_BROKER_URL)
+    cache_setting = values.setdefault("REDIS_LOCATION", NEW_SERVER_CACHE_URL)
+    if "CELERY_BROKER_URL" not in values:
+        values["CELERY_BROKER_URL"] = broker_setting(args.mode, cache_setting)
     values.setdefault("TELEMETRY_WORKER_ID", str(uuid.uuid4()))
     values.setdefault("TELEMETRY_WORKER_HMAC_KEY", secrets.token_urlsafe(48))
     values.setdefault("EMAIL_RECIPIENT_HMAC_KEY", secrets.token_urlsafe(48))
